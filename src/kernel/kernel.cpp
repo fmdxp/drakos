@@ -43,6 +43,7 @@
 #include "boot_diagnostics.hpp"
 #include "address_space_runtime_test.hpp"
 #include "kernel/smp.hpp"
+#include "kernel/ipc_runtime_test.hpp"
 #include "kernel/user_process.hpp"
 
 static void make_threads_and_processes()
@@ -160,8 +161,10 @@ extern "C" [[noreturn]] void kernel_main(void)
     scheduler_init();
     bool address_space_test = command_line_has_token(command_line,
         "drakos.test=address-space");
+    bool ipc_test = command_line_has_token(command_line, "drakos.test=ipc");
     if (address_space_test) run_address_space_runtime_test();
     scheduler_start_application_processors();
+    if (ipc_test && !run_ipc_runtime_test()) panic("IPC runtime test failed");
     if (address_space_test) {
         if (!run_process_exit_runtime_test())
             panic("Process exit runtime test failed");
@@ -184,7 +187,7 @@ extern "C" [[noreturn]] void kernel_main(void)
     // 5. Make all the kernel threads and processes
     make_threads_and_processes();
 
-    if (!address_space_test) start_initial_userspace(command_line);
+    if (!address_space_test && !ipc_test) start_initial_userspace(command_line);
 
 
     // Kernel is now initialized!

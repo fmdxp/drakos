@@ -127,6 +127,8 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
     process_final_thread = false;
     wait_wakeup_pending = false;
     waiting_on_process = nullptr;
+    waiting_on_object = nullptr;
+    ipc_operation_reference = nullptr;
     last_cpu = UINT32_MAX;
     cpu_migrations = 0;
     state = THREAD_READY; // Ready
@@ -291,6 +293,12 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
 
 Thread::~Thread() {
     cleanup_thread_user_stack(this);
+    waiting_on_object = nullptr;
+    if (ipc_operation_reference) {
+        KernelObject* reference = ipc_operation_reference;
+        ipc_operation_reference = nullptr;
+        reference->release();
+    }
     if (kernel_stack_base) {
         delete[] reinterpret_cast<uint8_t*>(kernel_stack_base);
         kernel_stack_base = 0;
@@ -705,6 +713,101 @@ void scheduler_wake_process_waiters(Process* wait_owner) {
         }
     }
     scheduler_unlock(flags);
+}
+
+bool scheduler_begin_ipc_operation(KernelObject* retained_reference) {
+    if (!retained_reference) return false;
+    uint64_t flags = scheduler_lock();
+    CpuSchedulerState* cpu = current_cpu_state();
+    Thread* current = cpu ? cpu->current : nullptr;
+    // The bootstrap thread runs as the current BSP context before it joins the
+    // normal run queue, but still needs to perform nonblocking IPC operations.
+    bool accepted = current && current->state == THREAD_RUNNING &&
+        !current->ipc_operation_reference;
+    if (accepted) current->ipc_operation_reference = retained_reference;
+    scheduler_unlock(flags);
+    return accepted;
+}
+
+void scheduler_finish_ipc_operation() {
+    uint64_t interrupt_flags;
+    asm volatile("pushfq; popq %0; cli" : "=r"(interrupt_flags) :: "memory");
+    KernelObject* reference = nullptr;
+    uint64_t flags = scheduler_lock();
+    CpuSchedulerState* cpu = current_cpu_state();
+    Thread* current = cpu ? cpu->current : nullptr;
+    if (current) {
+        reference = current->ipc_operation_reference;
+        current->ipc_operation_reference = nullptr;
+        current->waiting_on_object = nullptr;
+    }
+    scheduler_unlock(flags);
+    if (reference) reference->release();
+    if (interrupt_flags & 0x200) asm volatile("sti" ::: "memory");
+}
+
+bool scheduler_prepare_wait_object(const void* wait_owner) {
+    if (!wait_owner) return false;
+    uint64_t flags = scheduler_lock();
+    CpuSchedulerState* cpu = current_cpu_state();
+    Thread* current = cpu ? cpu->current : nullptr;
+    bool prepared = current && current->scheduler_enrolled &&
+        current->state == THREAD_RUNNING && current->ipc_operation_reference;
+    if (prepared) {
+        current->waiting_on_object = wait_owner;
+        current->wait_wakeup_pending = false;
+        current->state = THREAD_BLOCKING;
+    }
+    scheduler_unlock(flags);
+    return prepared;
+}
+
+void scheduler_clear_wait_object() {
+    uint64_t flags = scheduler_lock();
+    CpuSchedulerState* cpu = current_cpu_state();
+    Thread* current = cpu ? cpu->current : nullptr;
+    if (current) {
+        current->waiting_on_object = nullptr;
+        current->wait_wakeup_pending = false;
+    }
+    scheduler_unlock(flags);
+}
+
+void scheduler_wake_object_waiters(const void* wait_owner) {
+    if (!wait_owner) return;
+    uint64_t flags = scheduler_lock();
+    if (s_run_queue) {
+        Thread* thread = s_run_queue;
+        uint32_t remaining = s_runnable_count;
+        while (remaining-- && thread) {
+            if (thread->scheduler_enrolled && thread->waiting_on_object == wait_owner) {
+                if (thread->state == THREAD_BLOCKING || thread->state == THREAD_WAIT_SWITCH)
+                    thread->wait_wakeup_pending = true;
+                else if (thread->state == THREAD_BLOCKED)
+                    thread->state = THREAD_READY;
+            }
+            thread = thread->next;
+        }
+    }
+    scheduler_unlock(flags);
+}
+
+uint32_t scheduler_count_object_waiters(const void* wait_owner) {
+    if (!wait_owner) return 0;
+    uint64_t flags = scheduler_lock();
+    uint32_t count = 0;
+    if (s_run_queue) {
+        Thread* thread = s_run_queue;
+        uint32_t remaining = s_runnable_count;
+        while (remaining-- && thread) {
+            if (thread->scheduler_enrolled && thread->waiting_on_object == wait_owner &&
+                (thread->state == THREAD_BLOCKING || thread->state == THREAD_WAIT_SWITCH ||
+                 thread->state == THREAD_BLOCKED)) ++count;
+            thread = thread->next;
+        }
+    }
+    scheduler_unlock(flags);
+    return count;
 }
 
 void scheduler_terminate_thread(Thread* t) {

@@ -236,6 +236,8 @@ public:
     bool process_final_thread;
     bool wait_wakeup_pending;
     Process* waiting_on_process;
+    const void* waiting_on_object;
+    KernelObject* ipc_operation_reference;
     uint32_t last_cpu;
     uint32_t cpu_migrations;
     
@@ -258,6 +260,12 @@ void scheduler_block_current_thread();
 bool scheduler_prepare_wait_current_thread(Process* wait_owner);
 void scheduler_clear_current_thread_wait();
 void scheduler_wake_process_waiters(Process* wait_owner);
+bool scheduler_begin_ipc_operation(KernelObject* retained_reference);
+void scheduler_finish_ipc_operation();
+bool scheduler_prepare_wait_object(const void* wait_owner);
+void scheduler_clear_wait_object();
+void scheduler_wake_object_waiters(const void* wait_owner);
+uint32_t scheduler_count_object_waiters(const void* wait_owner);
 void scheduler_wake_thread(Thread* t);
 void scheduler_terminate_thread(Thread* t);
 ProcessExitRequestResult scheduler_exit_current_process(int32_t status);

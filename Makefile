@@ -85,7 +85,7 @@ LDFLAGS	=	-T linker.ld -nostdlib
 
 ## Targets ##
 
-.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure
+.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack test-ipc qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure qemu-test-ipc
 
 all: $(ISO) build_userspace
 
@@ -332,6 +332,21 @@ qemu-test-ssm-required-failure: $(ISO) build_userspace
 	grep -q 'SSM_ALL_SERVICES_STOPPED' "$$test_root/serial.log"; \
 	echo 'Required service failure and rollback QEMU test: PASS'
 
+qemu-test-ipc: $(ISO)
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-ipc-test.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	sed 's/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose drakos.test=ipc/' limine.conf > "$$test_root/root/limine.conf"; \
+	xorriso -as mkisofs -R -r -J -V DRAKOS-IPC-TEST --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/test.iso" >/dev/null 2>&1; \
+	set +e; timeout 12s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/test.iso" -m 256M -display none -serial "file:$$test_root/serial.log" -monitor none -no-reboot; qemu_status=$$?; set -e; \
+	if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/serial.log"; echo "QEMU IPC runtime exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	cat "$$test_root/serial.log"; \
+	grep -q 'IPC basic queue and FIFO: PASS' "$$test_root/serial.log"; \
+	grep -q 'IPC blocked receiver wakeup: PASS' "$$test_root/serial.log"; \
+	grep -q 'IPC close wakeup and reference cleanup: PASS' "$$test_root/serial.log"; \
+	grep -q 'IPC blocked-process termination cleanup: PASS' "$$test_root/serial.log"; \
+	echo 'Four-CPU IPC runtime QEMU test: PASS'
+
 debug: $(ISO) images seed_disk
 	qemu-system-x86_64 \
 		-cpu max \
@@ -371,6 +386,13 @@ build/ssm_core_tests: tests/ssm_core_test.cpp userspace/ssm/service_manager.cpp 
 
 test-ssm: build/ssm_core_tests
 	./build/ssm_core_tests
+
+build/ipc_tests: tests/ipc_test.cpp src/kernel/ipc.cpp src/kernel/handle.cpp include/kernel/ipc.hpp
+	@mkdir -p $(BUILD)
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror -pthread -DDRAKOS_HOST_TEST -Iinclude $^ -o $@
+
+test-ipc: build/ipc_tests
+	./build/ipc_tests
 
 build/user_stack_tests: tests/user_stack_test.cpp include/kernel/user_stack.hpp
 	@mkdir -p $(BUILD)

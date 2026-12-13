@@ -6,6 +6,7 @@ enum class KernelObjectType : uint8_t {
     Any = 0,
     File,
     SharedMemory,
+    IpcEndpoint,
 };
 
 enum KernelObjectRight : uint32_t {

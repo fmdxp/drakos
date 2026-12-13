@@ -305,3 +305,16 @@ outgoing user thread and restores the selected syscall context's value on the
 new CPU before `SYSRET`. This preserves the syscall return stack across
 migration; it does not change the existing process/address-space ownership or
 TLB rules.
+
+## IPC operation lifetime
+
+Kernel IPC endpoints are reference-counted `KernelObject`s. A send or receive
+temporarily retains the endpoint and records that reference on the current
+Thread. Blocking receive registers a scheduler wait channel keyed by the
+endpoint while holding the endpoint queue lock; send and close wake waiters
+before releasing that lock. The scheduler's existing wake latch covers
+threads between `THREAD_BLOCKING` and switch-out. If process termination kills
+a blocked receiver, deferred thread destruction releases its endpoint
+operation reference, so endpoint close and final release do not depend on the
+waiter returning to kernel code. Full IPC semantics are documented in
+[`ipc.md`](ipc.md).
