@@ -213,7 +213,10 @@ qemu-test-address-space: $(ISO)
 	grep -q 'controlled termination stopped all child threads: PASS' "$$test_root/serial.log"; \
 	grep -q 'controlled termination waitpid status and reap: PASS' "$$test_root/serial.log"; \
 	grep -q 'controlled process termination SMP runtime: PASS' "$$test_root/serial.log"; \
-	test "$$(grep -c 'user launch rollback stage: PASS' "$$test_root/serial.log")" -eq 6; \
+	grep -q 'address-space BSP-active remote destroy guard: PASS' "$$test_root/serial.log"; \
+	grep -q 'individual user-thread stack released while process active: PASS' "$$test_root/serial.log"; \
+	grep -q 'process/thread deferred cleanup order: PASS' "$$test_root/serial.log"; \
+	test "$$(grep -c 'user launch rollback stage: PASS' "$$test_root/serial.log")" -eq 9; \
 	grep -q 'address-space test: PASS' "$$test_root/serial.log"; \
 	grep -q 'SMP scheduler CPU initialization: PASS' "$$test_root/serial.log"; \
 	grep -q 'SMP concurrent kernel threads: PASS' "$$test_root/serial.log"; \

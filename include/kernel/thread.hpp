@@ -159,6 +159,9 @@ private:
     friend void process_finish_relationships(Process* process);
 };
 
+void process_test_fail_next_allocation();
+void process_test_fail_next_address_space_creation();
+
 
 enum ThreadState {
     THREAD_RUNNING,     // Thread is running
@@ -225,6 +228,9 @@ public:
     VmRegionResult stack_region_error;
     UserStackBuildResult user_stack_error;
     bool address_space_retained;
+    uintptr_t user_stack_virtual;
+    uintptr_t user_stack_physical;
+    bool user_stack_mapping_owned;
     bool scheduler_enrolled;
     bool process_final_thread;
     bool wait_wakeup_pending;

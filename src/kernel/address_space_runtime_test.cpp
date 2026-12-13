@@ -270,15 +270,18 @@ static bool release_test_process(Process* process) {
 }
 
 static bool run_empty_process_creation_test() {
-    Process* process = create_user_test_process();
-    if (!process) return false;
-    uintptr_t root = process->page_table_phys;
-    bool initialized_without_thread = process->state() == ProcessState::Ready &&
-        process->reference_count() == 1 && process->scheduler_threads == 0;
-    bool released = process->release() == ProcessResult::Success;
-    bool address_space_reclaimed =
-        vmm_retain_address_space(root) == VmmAddressSpaceResult::InvalidAddressSpace;
-    bool passed = initialized_without_thread && released && address_space_reclaimed;
+    bool passed = true;
+    for (size_t iteration = 0; iteration < 32 && passed; ++iteration) {
+        Process* process = create_user_test_process();
+        if (!process) { passed = false; break; }
+        uintptr_t root = process->page_table_phys;
+        bool initialized_without_thread = process->state() == ProcessState::Ready &&
+            process->reference_count() == 1 && process->scheduler_threads == 0;
+        bool released = process->release() == ProcessResult::Success;
+        bool address_space_reclaimed =
+            vmm_retain_address_space(root) == VmmAddressSpaceResult::InvalidAddressSpace;
+        passed = initialized_without_thread && released && address_space_reclaimed;
+    }
     boot_diagnostics_write(passed ? "process empty-create teardown: PASS\n" :
                                     "process empty-create teardown: FAIL\n");
     return passed;
@@ -286,7 +289,8 @@ static bool run_empty_process_creation_test() {
 
 static UserProcessCreateResult attempt_initial_user_process(RuntimeElfFileSystem& fs,
                                                              int failure_stage,
-                                                             UserProcessImage* output) {
+                                                             UserProcessImage* output,
+                                                             Process* parent = nullptr) {
     auto* node = new VFS::Node{};
     if (!node) return {};
     node->type = VFS::NodeType::FILE;
@@ -299,12 +303,14 @@ static UserProcessCreateResult attempt_initial_user_process(RuntimeElfFileSystem
         case 3: thread_test_fail_next_user_stack_mapping(); break;
         case 4: thread_test_fail_next_initialization(); break;
         case 5: scheduler_test_fail_next_publication(); break;
+        case 6: process_test_fail_next_allocation(); break;
+        case 7: process_test_fail_next_address_space_creation(); break;
         default: break;
     }
     static const char* const argv[] = {"alpha", "beta"};
     static const char* const envp[] = {"MODE=test"};
     const UserProcessArguments arguments{argv, 2, envp, 1};
-    return user_process_create_from_elf(file, 0, sizeof(fs.image), output, &arguments);
+    return user_process_create_from_elf(file, 0, sizeof(fs.image), output, &arguments, parent);
 }
 
 static bool run_initial_user_thread_test() {
@@ -318,14 +324,27 @@ static bool run_initial_user_thread_test() {
         UserProcessCreateError::ThreadInitializationFailed,
         UserProcessCreateError::ThreadInitializationFailed,
         UserProcessCreateError::SchedulerPublicationFailed,
+        UserProcessCreateError::ProcessCreationFailed,
+        UserProcessCreateError::ProcessCreationFailed,
+        UserProcessCreateError::InvalidParent,
     };
-    for (int failure_stage = 0; failure_stage <= 5; ++failure_stage) {
+    for (int failure_stage = 0; failure_stage <= 8; ++failure_stage) {
         fs.reset_image();
         if (failure_stage == 0)
             reinterpret_cast<Elf64_Ehdr*>(fs.image)->e_ident[0] = 0;
+        Process* invalid_parent = failure_stage == 8 ? new Process() : nullptr;
+        if (failure_stage == 8 && !invalid_parent) {
+            ok = false;
+            boot_diagnostics_write("user launch rollback stage: FAIL\n");
+            continue;
+        }
         UserProcessImage output{};
-        UserProcessCreateResult failed = attempt_initial_user_process(fs, failure_stage, &output);
+        UserProcessCreateResult failed = attempt_initial_user_process(
+            fs, failure_stage, &output, invalid_parent);
+        bool parent_released = !invalid_parent ||
+            invalid_parent->release() == ProcessResult::Success;
         bool correct = failed.error == expected_errors[failure_stage] && !output.process;
+        if (failure_stage == 8) correct &= invalid_parent != nullptr;
         if (failure_stage == 2)
             correct &= failed.thread_error == ThreadInitResult::UserStackOutOfMemory;
         if (failure_stage == 3)
@@ -335,6 +354,10 @@ static bool run_initial_user_thread_test() {
             correct &= failed.thread_error == ThreadInitResult::InjectedFailure;
         if (failure_stage == 5)
             correct &= failed.scheduler_error == SchedulerPublishResult::InjectedFailure;
+        if (failure_stage == 6 || failure_stage == 7)
+            correct &= failed.process_error == ProcessResult::OutOfMemory;
+        if (failure_stage == 8)
+            correct &= parent_released;
         ok &= correct;
         boot_diagnostics_write(correct ? "user launch rollback stage: PASS\n" :
                                           "user launch rollback stage: FAIL\n");
@@ -679,6 +702,15 @@ bool run_address_space_runtime_test() {
 
     VmmMappingInfo info = {};
     ok &= vmm_switch_address_space(root_a) == VmmAddressSpaceResult::Success;
+    uint64_t remote_destroy_result = UINT64_MAX;
+    bool bsp_active_rejected_remote_destroy =
+        smp_test_destroy_address_space_on_application_processor(root_a,
+            &remote_destroy_result) &&
+        remote_destroy_result == static_cast<uint64_t>(VmmAddressSpaceResult::ActiveAddressSpace);
+    ok &= bsp_active_rejected_remote_destroy;
+    boot_diagnostics_write(bsp_active_rejected_remote_destroy
+        ? "address-space BSP-active remote destroy guard: PASS\n"
+        : "address-space BSP-active remote destroy guard: FAIL\n");
     ok &= vmm_query_mapping(private_va, &info) && info.physical_page == owned_frame &&
           info.ownership == VmmMappingInfo::Ownership::Owned;
     ok &= vmm_query_mapping(only_a_va, &info) && info.physical_page == borrowed_frame;

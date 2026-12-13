@@ -4,6 +4,8 @@
 .global process_termination_parent
 .global process_termination_child_a
 .global process_termination_child_b
+.global process_termination_faulting_thread
+.global process_termination_survivor_thread
 
 process_termination_blob_start:
 .org 0x500
@@ -100,5 +102,16 @@ process_termination_child_b:
 process_termination_worker_b_loop:
     lock incq (%rcx)
     jmp process_termination_worker_b_loop
+
+.org 0x800
+process_termination_faulting_thread:
+    ud2
+
+.org 0x820
+process_termination_survivor_thread:
+    movabs $0x401090, %rcx
+process_termination_survivor_loop:
+    lock incq (%rcx)
+    jmp process_termination_survivor_loop
 
 process_termination_blob_end:

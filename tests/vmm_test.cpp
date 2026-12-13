@@ -13,6 +13,7 @@ volatile struct limine_memmap_request g_memmap_request = {};
 volatile struct limine_hhdm_request g_hhdm_request = {};
 
 bool smp_tlb_invalidate_page(uintptr_t) { return true; }
+bool smp_tlb_invalidate_page_for_root(uintptr_t, uintptr_t) { return true; }
 bool smp_tlb_flush_non_global() { return true; }
 bool smp_address_space_active(uintptr_t) { return false; }
 static bool test_nx_enabled = false;

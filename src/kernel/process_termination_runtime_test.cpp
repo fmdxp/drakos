@@ -11,6 +11,8 @@ extern "C" const uint8_t process_termination_blob_end[];
 extern "C" const uint8_t process_termination_parent[];
 extern "C" const uint8_t process_termination_child_a[];
 extern "C" const uint8_t process_termination_child_b[];
+extern "C" const uint8_t process_termination_faulting_thread[];
+extern "C" const uint8_t process_termination_survivor_thread[];
 
 namespace {
 constexpr uintptr_t kTerminationCodeVa = 0x00400000;
@@ -34,6 +36,83 @@ bool termination_wait_exited(Process* process) {
     for (size_t attempt = 0; attempt < 10000 &&
          process->state() != ProcessState::Exited; ++attempt) scheduler_yield();
     return process->state() == ProcessState::Exited;
+}
+
+bool run_individual_thread_cleanup_test(uintptr_t code_frame, uintptr_t data_frame) {
+    Process* process = nullptr;
+    if (Process::create_user(&process) != ProcessResult::Success || !process ||
+        !map_termination_pages(process, code_frame, data_frame)) {
+        if (process) (void)process->release();
+        return false;
+    }
+    auto entry = [](const uint8_t* symbol) {
+        return reinterpret_cast<void(*)()>(kTerminationCodeVa +
+            static_cast<uintptr_t>(symbol - process_termination_blob_start));
+    };
+    Thread* survivor = new Thread(process,
+        entry(process_termination_survivor_thread), true, "stack-cleanup-survivor");
+    Thread* faulting = new Thread(process,
+        entry(process_termination_faulting_thread), true, "stack-cleanup-faulting");
+    if (!survivor || !faulting || survivor->state == THREAD_DEAD ||
+        faulting->state == THREAD_DEAD) {
+        delete survivor;
+        delete faulting;
+        (void)process->release();
+        return false;
+    }
+    uintptr_t faulting_stack_va = faulting->user_stack_virtual;
+    uintptr_t faulting_stack_frame = faulting->user_stack_physical;
+    uintptr_t root = process->page_table_phys;
+    bool survivor_published =
+        scheduler_add_thread(survivor) == SchedulerPublishResult::Success;
+    bool faulting_published = survivor_published &&
+        scheduler_add_thread(faulting) == SchedulerPublishResult::Success;
+    if (!faulting_published) {
+        if (survivor_published) scheduler_terminate_thread(survivor);
+        else delete survivor;
+        if (faulting->scheduler_enrolled) scheduler_terminate_thread(faulting);
+        else delete faulting;
+        for (size_t attempt = 0; attempt < 10000 &&
+             process->state() != ProcessState::Exited; ++attempt) scheduler_yield();
+        if (process->state() == ProcessState::Exited) (void)process->release();
+        return false;
+    }
+
+    bool stack_released_while_process_alive = false;
+    for (size_t attempt = 0; attempt < 10000; ++attempt) {
+        VmRegion region{};
+        bool region_present = process->vm_regions.find(faulting_stack_va, &region);
+        bool owned_region_present = region_present && region.type == VmRegionType::Stack &&
+            region.start == faulting_stack_va;
+        if (region_present) VmRegionTable::release_snapshot(region);
+        if (scheduler_count_process_threads(process) == 1 &&
+            !pmm_is_allocated_page(faulting_stack_frame) && !owned_region_present) {
+            stack_released_while_process_alive = process->state() == ProcessState::Running;
+            break;
+        }
+        scheduler_yield();
+    }
+
+    ProcessTerminationRequestResult terminate_result =
+        scheduler_terminate_process(process, 19);
+    bool process_exited = termination_wait_exited(process);
+    bool root_reclaimed = vmm_retain_address_space(root) ==
+                          VmmAddressSpaceResult::InvalidAddressSpace;
+    for (size_t attempt = 0; attempt < 1000 && process->reference_count() > 1; ++attempt)
+        scheduler_yield();
+    bool references_drained = process->reference_count() == 1;
+    bool status_preserved = process->exit_status() == 19 &&
+                            process->has_explicit_exit_status();
+    bool released = process->release() == ProcessResult::Success;
+    bool passed = stack_released_while_process_alive &&
+        terminate_result == ProcessTerminationRequestResult::Success && process_exited &&
+        root_reclaimed && references_drained && status_preserved && released;
+    boot_diagnostics_write(stack_released_while_process_alive
+        ? "individual user-thread stack released while process active: PASS\n"
+        : "individual user-thread stack released while process active: FAIL\n");
+    boot_diagnostics_write(passed ? "process/thread deferred cleanup order: PASS\n"
+                                  : "process/thread deferred cleanup order: FAIL\n");
+    return passed;
 }
 }
 
@@ -145,8 +224,9 @@ bool run_process_termination_runtime_test() {
         }
         scheduler_yield();
     }
+    bool individual_cleanup = run_individual_thread_cleanup_test(code_frame, data_frame);
     bool passed = parent_exited && child_exited && all_target_threads_stopped &&
-        wait_collected_status && refs_drained;
+        wait_collected_status && refs_drained && individual_cleanup;
     boot_diagnostics_write(all_target_threads_stopped
         ? "controlled termination stopped all child threads: PASS\n"
         : "controlled termination stopped all child threads: FAIL\n");

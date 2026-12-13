@@ -31,6 +31,9 @@ On failure, no thread is published. The helper destroys the unpublished
 process, which reclaims ELF mappings, registered image regions, and any stack
 resource already attached. The supplied file remains caller-owned. Cleanup
 failures are treated as kernel errors instead of being silently ignored.
+During thread retirement, the thread's own user stack mapping is removed before
+its address-space reference is dropped; failed unpublished creation follows the
+same stack cleanup ownership path.
 
 `user_process_create_from_elf` accepts `UserProcessArguments` with kernel-owned
 pointer arrays. It rejects missing arrays or strings, more than 32 arguments
@@ -55,9 +58,12 @@ launches it through this API with two arguments and one environment entry, and
 verifies ring-3 code checks, pointer/string contents, stack alignment, a
 `getpid` syscall, and controlled invalid-opcode retirement. The kernel test
 also checks the exception's CPL, RIP, RSP, process association, and stack
-marker. Failure injection still covers ELF validation, thread allocation,
-user-stack allocation and mapping, thread initialization, and scheduler
-publication.
+marker. Failure injection covers ELF validation, thread allocation,
+user-stack allocation and mapping, thread initialization, scheduler publication,
+process-object allocation, address-space creation, and invalid parent-child
+registration. The invalid-parent case verifies the propagated error, null
+output process, and cleanup of its test parent reference; it does not count all
+physical frames used during the ELF transaction.
 
 ## Limits
 

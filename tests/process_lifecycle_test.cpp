@@ -131,6 +131,22 @@ bool run_process_lifecycle_test() {
         ok = false;
     }
 
+    size_t pages_before_object_failure = count_available_pages();
+    process_test_fail_next_allocation();
+    Process* allocation_failure_process = nullptr;
+    ProcessResult object_failure = Process::create_user(&allocation_failure_process);
+    size_t pages_after_object_failure = count_available_pages();
+    ok &= object_failure == ProcessResult::OutOfMemory && !allocation_failure_process &&
+        pages_before_object_failure == pages_after_object_failure;
+
+    size_t pages_before_root_failure = count_available_pages();
+    process_test_fail_next_address_space_creation();
+    Process* root_failure_process = nullptr;
+    ProcessResult root_failure = Process::create_user(&root_failure_process);
+    size_t pages_after_root_failure = count_available_pages();
+    ok &= root_failure == ProcessResult::OutOfMemory && !root_failure_process &&
+        pages_before_root_failure == pages_after_root_failure;
+
     size_t pages_before_failure = count_available_pages();
     vmm_test_fail_registry_allocation_after(0);
     Process* failed = nullptr;

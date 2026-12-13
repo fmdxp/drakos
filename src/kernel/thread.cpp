@@ -78,6 +78,35 @@ static CpuSchedulerState* current_cpu_state() {
     return index < SCHEDULER_MAX_CPUS ? &s_cpu_scheduler[index] : nullptr;
 }
 
+static void cleanup_thread_user_stack(Thread* thread) {
+    if (!thread || !thread->user_stack_mapping_owned) return;
+    Process* process = thread->parent_process;
+    if (!process || !thread->user_stack_virtual)
+        panic("User stack cleanup lost its owning process or address");
+
+    const uintptr_t stack_start = thread->user_stack_virtual;
+    const uintptr_t stack_end = stack_start + PAGE_SIZE;
+    process->lock_user_mappings();
+    VmRegion region{};
+    bool has_region = process->vm_regions.find(stack_start, &region);
+    bool owns_region = has_region && region.type == VmRegionType::Stack &&
+        region.start == stack_start && region.end == stack_end;
+    if (has_region) VmRegionTable::release_snapshot(region);
+
+    // munmap may already have removed this stack. If the address has since
+    // been reused for another region, leave that new mapping untouched.
+    if (owns_region) {
+        if (process->vm_regions.remove(stack_start, stack_end) != VmRegionResult::Success)
+            panic("User stack region could not be retired");
+        if (vmm_unmap_page(process->page_table_phys, stack_start) != VmmUnmapResult::Success)
+            panic("User stack mapping could not be retired");
+    }
+    thread->user_stack_mapping_owned = false;
+    thread->user_stack_virtual = 0;
+    thread->user_stack_physical = 0;
+    process->unlock_user_mappings();
+}
+
 
 static void idle_main() {
     while (1) asm volatile("hlt");
@@ -91,6 +120,9 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
     tid = __atomic_add_fetch(&next_tid, 1, __ATOMIC_RELAXED) - 1;
     parent_process = parent;
     address_space_retained = false;
+    user_stack_virtual = 0;
+    user_stack_physical = 0;
+    user_stack_mapping_owned = false;
     scheduler_enrolled = false;
     process_final_thread = false;
     wait_wakeup_pending = false;
@@ -195,17 +227,22 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
         for (size_t i = 0; i < PAGE_SIZE; ++i) stack_bytes[i] = 0;
         uint64_t stack_flags = VMM_PRESENT | VMM_WRITE | VMM_USER;
         if (nx_enabled()) stack_flags |= VMM_NX;
+        parent_process->lock_user_mappings();
         if (__atomic_exchange_n(&s_fail_next_user_stack_mapping, false, __ATOMIC_ACQ_REL))
             stack_mapping_error = VmmMapResult::PageTableOutOfMemory;
         else
             stack_mapping_error = vmm_map_owned_page(parent_process->page_table_phys,
                 user_stack_virt, user_stack_phys, stack_flags);
         if (stack_mapping_error != VmmMapResult::Success) {
+            parent_process->unlock_user_mappings();
             pmm_free_page(user_stack_phys);
             state = THREAD_DEAD;
             initialization_result = ThreadInitResult::UserStackMappingFailed;
             return;
         }
+        user_stack_virtual = user_stack_virt;
+        user_stack_physical = user_stack_phys;
+        user_stack_mapping_owned = true;
         VmRegion stack_region{static_cast<uint8_t>(VM_PERM_READ | VM_PERM_WRITE),
             VmRegionType::Stack, VmRegionSharing::Private, 0,
             user_stack_virt, user_stack_virt + PAGE_SIZE, 0, nullptr};
@@ -214,10 +251,15 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
             if (vmm_unmap_page(parent_process->page_table_phys, user_stack_virt) !=
                 VmmUnmapResult::Success)
                 panic("Failed to roll back an unpublished user stack mapping");
+            user_stack_virtual = 0;
+            user_stack_physical = 0;
+            user_stack_mapping_owned = false;
+            parent_process->unlock_user_mappings();
             state = THREAD_DEAD;
             initialization_result = ThreadInitResult::UserStackRegionFailed;
             return;
         }
+        parent_process->unlock_user_mappings();
 
         const UserProcessArguments empty_arguments{};
         uintptr_t initial_stack_pointer = 0;
@@ -247,6 +289,7 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
 }
 
 Thread::~Thread() {
+    cleanup_thread_user_stack(this);
     if (kernel_stack_base) {
         delete[] reinterpret_cast<uint8_t*>(kernel_stack_base);
         kernel_stack_base = 0;
@@ -517,6 +560,7 @@ extern "C" Context* scheduler_switch(Context* current_context) {
         Thread* item = dead_threads;
         dead_threads = item->next;
         Process* process = item->parent_process;
+        cleanup_thread_user_stack(item);
         if (item->address_space_retained && process) {
             VmmAddressSpaceResult release_result = vmm_release_address_space(process->page_table_phys);
             if (release_result != VmmAddressSpaceResult::Success)

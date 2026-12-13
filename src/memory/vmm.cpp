@@ -802,7 +802,10 @@ VmmUnmapResult vmm_unmap_page(uintptr_t root, uintptr_t virt) {
     bool active = root == (read_cr3() & PTE_ADDR_MASK);
     bool shared_kernel_mapping = root == s_kernel_pml4 && !user;
     if (active || shared_kernel_mapping) invlpg(virt);
-    if (!smp_tlb_invalidate_page(virt)) panic("TLB shootdown timed out during unmap");
+    bool shootdown_ok = user
+        ? smp_tlb_invalidate_page_for_root(root, virt)
+        : smp_tlb_invalidate_page(virt);
+    if (!shootdown_ok) panic("TLB shootdown timed out during unmap");
 
     // Reclaim only lower-half tables belonging to a registered user root.
     if (user && table_empty(pt)) {

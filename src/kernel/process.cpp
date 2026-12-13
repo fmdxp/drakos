@@ -9,6 +9,8 @@ namespace {
 constexpr uint32_t kDestroyingReferenceCount = UINT32_MAX;
 constexpr uintptr_t kInitialUserStackTop = 0x00007FFFF0000000ULL;
 static volatile bool s_relationship_lock = false;
+static volatile bool s_fail_next_process_allocation = false;
+static volatile bool s_fail_next_address_space_creation = false;
 
 uint64_t relationship_lock() {
 #ifdef DRAKOS_HOST_TEST
@@ -55,6 +57,14 @@ ProcessTerminationRequestResult scheduler_terminate_process(Process*, int32_t) {
 }
 #endif
 
+void process_test_fail_next_allocation() {
+    __atomic_store_n(&s_fail_next_process_allocation, true, __ATOMIC_RELEASE);
+}
+
+void process_test_fail_next_address_space_creation() {
+    __atomic_store_n(&s_fail_next_address_space_creation, true, __ATOMIC_RELEASE);
+}
+
 Process::Process()
     : pid(allocate_process_id()), page_table_phys(vmm_get_kernel_pml4()), is_user(false),
       scheduler_threads(0), next_user_stack_top(kInitialUserStackTop),
@@ -93,6 +103,9 @@ ProcessResult Process::create_user(Process** output) {
     if (!output) return ProcessResult::InvalidArgument;
     *output = nullptr;
 
+    if (__atomic_exchange_n(&s_fail_next_process_allocation, false, __ATOMIC_ACQ_REL))
+        return ProcessResult::OutOfMemory;
+
     Process* process = nullptr;
 #ifdef DRAKOS_HOST_TEST
     process = new Process(UserProcessTag{});
@@ -115,7 +128,9 @@ ProcessResult Process::create_user(Process** output) {
         return ProcessResult::InvalidState;
     }
 
-    uintptr_t root = vmm_create_address_space();
+    uintptr_t root = __atomic_exchange_n(&s_fail_next_address_space_creation, false,
+                                         __ATOMIC_ACQ_REL)
+        ? 0 : vmm_create_address_space();
     if (!root) {
         __atomic_store_n(&process->lifecycle_state,
                          static_cast<uint8_t>(ProcessState::Exited), __ATOMIC_RELEASE);

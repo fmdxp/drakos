@@ -17,7 +17,10 @@ static constexpr uint8_t SMP_IPI_VECTOR = 241;
 static constexpr uint8_t SMP_RESCHEDULE_VECTOR = 239;
 static constexpr uint64_t SMP_TIMEOUT_TICKS = 1000000000ULL;
 
-enum class SmpCommand : uint8_t { None, InvalidatePage, FlushNonGlobal, SwitchAddressSpace, ReadVirtual, StartScheduler, TestNoAck };
+enum class SmpCommand : uint8_t {
+    None, InvalidatePage, FlushNonGlobal, SwitchAddressSpace, ReadVirtual,
+    StartScheduler, TestNoAck, TestDestroyAddressSpace
+};
 
 struct SmpCpu {
     // syscall_entry.S uses these fixed first two offsets through IA32_GS_BASE.
@@ -80,7 +83,8 @@ static void report_ipi_timeout(const SmpCpu& cpu, SmpCommand command) {
 
 static SmpCpu* cpu_by_lapic(uint32_t lapic_id) {
     for (uint32_t i = 0; i < s_cpu_count; ++i)
-        if (s_cpus[i].online && s_cpus[i].lapic_id == lapic_id) return &s_cpus[i];
+        if (__atomic_load_n(&s_cpus[i].online, __ATOMIC_ACQUIRE) &&
+            s_cpus[i].lapic_id == lapic_id) return &s_cpus[i];
     return nullptr;
 }
 
@@ -230,11 +234,16 @@ void smp_set_local_active_root(uintptr_t root_phys) {
 
 void smp_handle_ipi() {
     SmpCpu* cpu = cpu_by_lapic(current_lapic_id());
-    if (!cpu || cpu->bootstrap) return;
+    if (!cpu) return;
     uint64_t sequence = __atomic_load_n(&cpu->request_sequence, __ATOMIC_ACQUIRE);
     if (sequence == __atomic_load_n(&cpu->acknowledged_sequence, __ATOMIC_RELAXED)) return;
 
     SmpCommand command = __atomic_load_n(&cpu->command, __ATOMIC_RELAXED);
+    // The BSP participates in production TLB shootdowns. Test-only commands
+    // remain AP-only so they cannot move the boot processor's address space.
+    if (cpu->bootstrap && command != SmpCommand::InvalidatePage &&
+        command != SmpCommand::FlushNonGlobal)
+        return;
     bool acknowledge = true;
     switch (command) {
         case SmpCommand::InvalidatePage: {
@@ -267,6 +276,12 @@ void smp_handle_ipi() {
         case SmpCommand::TestNoAck:
             acknowledge = false;
             break;
+        case SmpCommand::TestDestroyAddressSpace: {
+            uintptr_t root = __atomic_load_n(&cpu->address_space, __ATOMIC_RELAXED);
+            __atomic_store_n(&cpu->read_value,
+                static_cast<uint64_t>(vmm_destroy_address_space(root)), __ATOMIC_RELAXED);
+            break;
+        }
         case SmpCommand::None:
             break;
     }
@@ -328,7 +343,26 @@ bool smp_tlb_invalidate_page(uintptr_t virtual_address) {
     uint32_t local_lapic_id = current_lapic_id();
     for (uint32_t i = 0; i < s_cpu_count && success; ++i) {
         SmpCpu& cpu = s_cpus[i];
-        if (cpu.online && !cpu.bootstrap && cpu.lapic_id != local_lapic_id) {
+        if (__atomic_load_n(&cpu.online, __ATOMIC_ACQUIRE) &&
+            cpu.lapic_id != local_lapic_id) {
+            success = issue_command(cpu, SmpCommand::InvalidatePage, virtual_address, 0);
+            if (!success) report_ipi_timeout(cpu, SmpCommand::InvalidatePage);
+        }
+    }
+    unlock_sender(flags);
+    return success;
+}
+
+bool smp_tlb_invalidate_page_for_root(uintptr_t root_phys, uintptr_t virtual_address) {
+    if (!s_initialized) return true;
+    uint64_t flags = lock_sender();
+    bool success = true;
+    uint32_t local_lapic_id = current_lapic_id();
+    for (uint32_t i = 0; i < s_cpu_count && success; ++i) {
+        SmpCpu& cpu = s_cpus[i];
+        if (__atomic_load_n(&cpu.online, __ATOMIC_ACQUIRE) &&
+            cpu.lapic_id != local_lapic_id &&
+            __atomic_load_n(&cpu.active_root, __ATOMIC_ACQUIRE) == root_phys) {
             success = issue_command(cpu, SmpCommand::InvalidatePage, virtual_address, 0);
             if (!success) report_ipi_timeout(cpu, SmpCommand::InvalidatePage);
         }
@@ -344,7 +378,8 @@ bool smp_tlb_flush_non_global() {
     uint32_t local_lapic_id = current_lapic_id();
     for (uint32_t i = 0; i < s_cpu_count && success; ++i) {
         SmpCpu& cpu = s_cpus[i];
-        if (cpu.online && !cpu.bootstrap && cpu.lapic_id != local_lapic_id) {
+        if (__atomic_load_n(&cpu.online, __ATOMIC_ACQUIRE) &&
+            cpu.lapic_id != local_lapic_id) {
             success = issue_command(cpu, SmpCommand::FlushNonGlobal, 0, 0);
             if (!success) report_ipi_timeout(cpu, SmpCommand::FlushNonGlobal);
         }
@@ -356,10 +391,27 @@ bool smp_tlb_flush_non_global() {
 bool smp_address_space_active(uintptr_t root_phys) {
     for (uint32_t i = 0; i < s_cpu_count; ++i) {
         SmpCpu& cpu = s_cpus[i];
-        if (cpu.online && !cpu.bootstrap &&
+        if (__atomic_load_n(&cpu.online, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&cpu.active_root, __ATOMIC_ACQUIRE) == root_phys) return true;
     }
     return false;
+}
+
+bool smp_test_destroy_address_space_on_application_processor(uintptr_t root_phys,
+                                                              uint64_t* raw_result) {
+    if (!s_initialized || !raw_result) return false;
+    uint64_t flags = lock_sender();
+    bool success = false;
+    for (uint32_t i = 0; i < s_cpu_count; ++i) {
+        SmpCpu& cpu = s_cpus[i];
+        if (!cpu.bootstrap && __atomic_load_n(&cpu.online, __ATOMIC_ACQUIRE)) {
+            success = issue_command(cpu, SmpCommand::TestDestroyAddressSpace,
+                                    0, root_phys, raw_result);
+            break;
+        }
+    }
+    unlock_sender(flags);
+    return success;
 }
 
 bool smp_test_switch_address_space(uintptr_t root_phys) {

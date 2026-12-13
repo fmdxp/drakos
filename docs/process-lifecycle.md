@@ -77,6 +77,16 @@ the Process remain protected by their existing references until deferred
 reclamation finishes. Publishing Exited notifies an attached parent and wakes
 its waiters.
 
+Each user Thread owns its one-page user stack mapping and Stack VM-region entry
+from successful mapping and region registration until that Thread is retired.
+The scheduler removes that region and unmaps the stack after the thread is no
+longer current or pending on any CPU, before dropping its address-space
+reference. A thread destroyed before publication uses the same cleanup path.
+The VMM releases the stack frame because this stack mapping was created as an
+owned mapping; thread cleanup never frees a frame separately. If `munmap`
+already removed the region, cleanup treats that as completed and does not
+unmap a later mapping that reused the address.
+
 ## Parent-child ownership and wait/reap
 
 `process_attach_child(parent, child)` establishes a relationship only between
@@ -177,6 +187,44 @@ the reference is restored and an explicit error is returned so the caller can
 retry. A Process object is deleted only after it is Exited and its last
 reference is released.
 
+| Resource | Owner and ownership start | Release point |
+| --- | --- | --- |
+| Process object | Creator reference returned by `Process::create_user` | Final `release` after Exited and all thread, parent-link, and scheduler references drain |
+| User root and lower page tables | Process owns the registered VMM address space; VMM owns page-table pages | Process deferred cleanup after thread count and VMM references reach zero and no CPU reports the root active |
+| ELF image pages | VMM owned mappings created by the ELF loader; VM-region table records ranges | Address-space destruction after process threads retire; load rollback unmaps pages already installed |
+| User stack page and Stack region | Thread records the mapping after map success and registers the region before publication; VMM owns the physical frame. If region registration fails, the mapping is immediately rolled back. | Thread retirement after it is absent from every CPU's active/pending scheduler slots; VMM unmap frees the frame |
+| Thread kernel stack and FPU state | Thread object | Thread destructor after scheduler retirement, or immediately for an unpublished thread |
+| Process handles | Process handle table owns its handle references | `close_all` during process resource cleanup |
+| Parent-child link | Parent list owns one retained child reference; child's parent pointer is weak | Successful wait/reap or parent orphan detachment |
+| Scheduler cleanup reference | Scheduler takes one Process reference when final-thread cleanup is queued | After successful terminal cleanup; retained across retries |
+| Wait state | Wait queue entries point to Threads; each waiter Thread retains its Process | Wake/recheck and normal Thread retirement; there is no separate wait-object allocation |
+| Executable `FileObject` | Caller of `user_process_create_from_elf` | Caller closes/releases it; ELF loading does not take ownership |
+
+## Address-space and SMP cleanup guarantees
+
+The scheduler's global run-queue lock serializes process termination,
+thread publication, and thread selection. It removes dead threads only when
+they are absent from every CPU's current and switch-pending slots. A retiring
+thread switches to another root before its user stack is unmapped, and its VMM
+address-space reference remains held until after that unmap. The last thread's
+deferred cleanup reference keeps the Process alive while its root is destroyed;
+cleanup retries a root that is still active or has outstanding VMM references.
+
+Address-space activity includes the bootstrap processor as well as application
+processors. Per-page user unmaps send invalidation IPIs only to online CPUs
+whose published active root is the affected user root. CPUs that switched away
+have reloaded CR3 without PCID, which discards their non-global translations;
+new activations of the root cannot race root destruction because the scheduler
+no longer has a live enrolled thread for that process. Shared kernel mappings
+still invalidate all online CPUs, including the bootstrap processor. VMM
+shootdown waits run with the existing high-priority IPI delivery enabled.
+
+These are kernel/QEMU guarantees under the current no-PCID address-space
+switching model. They do not establish device DMA quiescence, real-hardware
+behavior, or safety for future shared address spaces, PCID use, or new ways to
+activate a root outside scheduler enrollment. Such changes must extend the
+shootdown and lifetime protocol before they can be considered safe.
+
 ## Thread and scheduler integration
 
 User-thread construction now requires a Ready or Running user Process with an
@@ -205,6 +253,15 @@ termination QEMU test requests termination of a two-thread child from its
 parent, exercises cleanup of a Ready child with no threads, checks invalid and
 unrelated PIDs, verifies that both child threads stop on four CPUs, then
 collects the requested statuses with `waitpid`.
+
+Milestone 8 runtime checks add process-object and address-space-creation
+failure injection, invalid-parent registration rollback, 32 repeated empty
+process/address-space create-and-destroy cycles, and a two-thread process where
+one thread faults while its sibling remains alive. The test verifies that the
+faulting thread's stack frame and VM region are released while the process is
+still running, then terminates and reaps the remaining thread and checks that
+the root registry entry and thread references drain. These are targeted
+failure and four-CPU scheduler tests, not exhaustive race proofs.
 
 Direct `scheduler_terminate_thread` still terminates one thread only; the
 userspace `exit` syscall and direct-child `terminate` syscall are process-wide.

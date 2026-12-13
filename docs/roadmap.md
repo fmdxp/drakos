@@ -36,8 +36,15 @@ It does not imply that listed future capabilities already work.
   remote CPUs, and uses the existing deferred cleanup and `waitpid` status
   paths. Four-CPU QEMU checks invalid/unrelated PIDs, a two-thread child, and
   status collection; see [process-lifecycle.md](process-lifecycle.md).
-- **Milestones 8–9 not started:** later process/resource cleanup and userspace
-  launch integration work remain unimplemented.
+- **Milestone 8 complete:** per-thread user-stack mappings are retired before
+  address-space references, process and address-space creation rollback is
+  failure-injection tested, and four-CPU QEMU checks exercise process cleanup,
+  active-root rejection, and SMP teardown. The SMP test exposed and fixed
+  shootdowns targeting CPUs that had already switched away from a private user
+  root. The current CR3 reload model and remaining limitations are documented
+  in [process-lifecycle.md](process-lifecycle.md).
+- **Milestone 9 not started:** userspace launch integration work remains
+  unimplemented.
 
 ## System services
 
