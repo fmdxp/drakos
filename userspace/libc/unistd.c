@@ -25,6 +25,10 @@ int getpid(void) {
     return (int)syscall0(SYS_getpid);
 }
 
+int64_t spawn(const char *path, const char *const argv[], const char *const envp[]) {
+    return (int64_t)syscall3(SYS_spawn, (uint64_t)path, (uint64_t)argv, (uint64_t)envp);
+}
+
 int64_t waitpid(int64_t pid, int32_t *status) {
     return (int64_t)syscall2(SYS_waitpid, (uint64_t)pid, (uint64_t)status);
 }

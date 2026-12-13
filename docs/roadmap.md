@@ -43,25 +43,24 @@ It does not imply that listed future capabilities already work.
   shootdowns targeting CPUs that had already switched away from a private user
   root. The current CR3 reload model and remaining limitations are documented
   in [process-lifecycle.md](process-lifecycle.md).
-- **Milestone 9 not started:** userspace launch integration work remains
-  unimplemented.
+- **Milestone 9 complete:** normal boot attempts to load `/sata/ssm.elf` after
+  kernel services, SMP, and scheduler startup. Syscall 59 provides bounded
+  direct-child spawn through the existing transactional ELF launcher. The
+  Ring 3 SSM loads the VFS configuration, starts dependency-ordered services,
+  blocks in `waitpid`, collects statuses, applies restart policy, and performs
+  reverse-order controlled shutdown. Four-CPU QEMU tests exercise service
+  execution, dependency ordering, missing/invalid optional executables,
+  restart behavior, and shutdown; see
+  [user-process-launch.md](user-process-launch.md) and
+  [system-service-manager.md](system-service-manager.md).
 
 ## System services
 
-The SSM host-side policy core is implemented in `userspace/ssm/`; service
-configuration and dependency/lifecycle/restart policy have focused tests via
-`make test-ssm`. A running SSM is not complete. The following work is required
-in order:
-
-1. Start a first userspace process during boot and provide a safe userspace
-   process creation API with arguments and environment.
-2. Add shutdown timeout behavior around the existing direct-child termination
-   syscall.
-3. Define a boot-available service configuration source.
-4. Add userspace IPC and service discovery/status messages.
-5. Integrate the SSM executable and verify multiple independent services,
-   dependency startup/failure propagation, restart policy, controlled shutdown,
-   and cleanup in QEMU.
+The SSM runtime is implemented in `userspace/ssm/`. Its host policy tests are
+`make test-ssm`; actual process management is exercised by
+`make qemu-test-userspace` with four virtual CPUs. Runtime timeouts, service
+privilege separation, IPC/discovery, shell/login, and recovery userspace remain
+future work and are not part of Milestone 9.
 
 See [system-service-manager.md](system-service-manager.md) for the current
 architecture, config format, test scope, and explicit limitations.

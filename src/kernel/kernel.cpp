@@ -43,6 +43,7 @@
 #include "boot_diagnostics.hpp"
 #include "address_space_runtime_test.hpp"
 #include "kernel/smp.hpp"
+#include "kernel/user_process.hpp"
 
 static void make_threads_and_processes()
 {
@@ -79,15 +80,53 @@ static void make_threads_and_processes()
 }
 
 
-static bool command_line_has_test(const char* command_line) {
-    constexpr char requested[] = "drakos.test=address-space";
+static bool command_line_has_token(const char* command_line, const char* requested) {
     if (!command_line) return false;
+    size_t requested_length = 0;
+    while (requested && requested[requested_length]) ++requested_length;
+    if (!requested_length) return false;
     for (const char* at = command_line; *at; ++at) {
+        if (at != command_line && at[-1] != ' ' && at[-1] != '\t') continue;
         size_t i = 0;
-        while (requested[i] && at[i] == requested[i]) ++i;
-        if (!requested[i]) return true;
+        while (i < requested_length && at[i] == requested[i]) ++i;
+        if (i == requested_length && (at[i] == 0 || at[i] == ' ' || at[i] == '\t')) return true;
     }
     return false;
+}
+
+static void start_initial_userspace(const char* command_line) {
+    bool test_boot = command_line_has_token(command_line, "drakos.test=userspace");
+    const char* executable = "/sata/ssm.elf";
+    if (command_line_has_token(command_line, "drakos.test=userspace-missing"))
+        executable = "/sata/missing.elf";
+    else if (command_line_has_token(command_line, "drakos.test=userspace-invalid"))
+        executable = "/sata/bad.elf";
+
+    VFS::FileObject* file = vfs_open_file(executable, VFS_O_READ);
+    if (!file) {
+        boot_diagnostics_write("initial userspace: executable is missing from /sata\n");
+        return;
+    }
+    uint64_t file_size = file->size();
+    const char* argv[3] = {executable, "/sata/ssm.cfg", nullptr};
+    size_t argc = 2;
+    if (test_boot) argv[argc++] = "--self-test-shutdown";
+    const char* envp[] = {"DRAKOS_BOOT=1"};
+    const UserProcessArguments arguments{argv, argc, envp, 1};
+    UserProcessImage image{};
+    UserProcessCreateResult result = user_process_create_from_elf(
+        *file, 0, file_size, &image, &arguments);
+    file->release();
+    if (result.error != UserProcessCreateError::Success || !image.process) {
+        boot_diagnostics_write(result.error == UserProcessCreateError::ElfLoadFailed
+            ? "initial userspace: executable is not a valid supported ELF\n"
+            : "initial userspace: process creation or publication failed\n");
+        return;
+    }
+
+    boot_diagnostics_write("initial userspace: SSM process published\n");
+    if (image.process->release() != ProcessResult::Success)
+        panic("Initial userspace creator reference could not be released");
 }
 
 extern "C" [[noreturn]] void kernel_main(void)
@@ -119,9 +158,11 @@ extern "C" [[noreturn]] void kernel_main(void)
     // state and release APs into the shared scheduler.
     if (!smp_initialize()) panic("SMP initialization failed");
     scheduler_init();
-    if (command_line_has_test(command_line)) run_address_space_runtime_test();
+    bool address_space_test = command_line_has_token(command_line,
+        "drakos.test=address-space");
+    if (address_space_test) run_address_space_runtime_test();
     scheduler_start_application_processors();
-    if (command_line_has_test(command_line)) {
+    if (address_space_test) {
         if (!run_process_exit_runtime_test())
             panic("Process exit runtime test failed");
         if (!run_process_wait_runtime_test())
@@ -142,6 +183,8 @@ extern "C" [[noreturn]] void kernel_main(void)
     
     // 5. Make all the kernel threads and processes
     make_threads_and_processes();
+
+    if (!address_space_test) start_initial_userspace(command_line);
 
 
     // Kernel is now initialized!

@@ -30,6 +30,9 @@ CXXFLAGS = -std=c++20 $(CFLAGS)
 TARGET_ELF = hello.elf
 TARGET_DRK = hello.drk
 ARGS_ENV_TEST_ELF = args_env_test.elf
+SSM_ELF = ssm.elf
+SERVICE_ELFS = dia.elf chi.elf ret.elf bas.elf
+LIBC_OBJS = $(SRCS_C:.c=.o) $(SRCS_S:.S=.o)
 
 SRCS_C = $(wildcard libc/*.c)
 SRCS_CXX = hello.cpp
@@ -37,7 +40,7 @@ SRCS_S = $(wildcard libc/*.S)
 
 OBJS = $(SRCS_C:.c=.o) $(SRCS_CXX:.cpp=.o) $(SRCS_S:.S=.o)
 
-all: $(TARGET_DRK) $(ARGS_ENV_TEST_ELF)
+all: $(TARGET_DRK) $(ARGS_ENV_TEST_ELF) $(SSM_ELF) $(SERVICE_ELFS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -58,5 +61,21 @@ $(ARGS_ENV_TEST_ELF): ../src/kernel/user_args_test_blob.S args_env_test.ld
 	$(CC) $(CFLAGS) -c $< -o args_env_test.o
 	$(LD) -T args_env_test.ld -o $@ args_env_test.o
 
+$(SSM_ELF): $(LIBC_OBJS) ssm/main.o ssm/service_manager.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) ssm/main.o ssm/service_manager.o
+
+dia.elf: $(LIBC_OBJS) services/diag.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) services/diag.o
+
+chi.elf: $(LIBC_OBJS) services/child.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) services/child.o
+
+ret.elf: $(LIBC_OBJS) services/retry.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) services/retry.o
+
+bas.elf: $(LIBC_OBJS) services/base.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) services/base.o
+
 clean:
-	rm -f *.o $(TARGET_ELF) $(TARGET_DRK) $(ARGS_ENV_TEST_ELF)
+	rm -f *.o libc/*.o ssm/*.o services/*.o $(TARGET_ELF) $(TARGET_DRK) \
+		$(ARGS_ENV_TEST_ELF) $(SSM_ELF) $(SERVICE_ELFS)

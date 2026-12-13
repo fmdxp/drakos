@@ -12,6 +12,8 @@ bool smp_processor_online(uint32_t processor_index);
 bool smp_request_reschedule(uint32_t processor_index);
 bool smp_start_application_processors();
 void smp_set_kernel_stack(uintptr_t stack);
+uintptr_t smp_get_local_user_rsp();
+void smp_set_local_user_rsp(uintptr_t user_rsp);
 void smp_set_local_active_root(uintptr_t root_phys);
 bool smp_tlb_invalidate_page(uintptr_t virtual_address);
 bool smp_tlb_invalidate_page_for_root(uintptr_t root_phys, uintptr_t virtual_address);

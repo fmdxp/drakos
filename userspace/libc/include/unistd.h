@@ -14,6 +14,7 @@ int open(const char *pathname, int flags);
 int close(int fd);
 int lseek(int fd, int offset, int whence);
 int getpid(void);
+int64_t spawn(const char *path, const char *const argv[], const char *const envp[]);
 int64_t waitpid(int64_t pid, int32_t *status);
 int terminate(int64_t pid, int32_t status);
 void sched_yield(void);

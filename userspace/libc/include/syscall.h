@@ -30,6 +30,7 @@ uint64_t syscall6(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3, uin
 #define SYS_dup2       33
 #define SYS_nanosleep  35
 #define SYS_getpid     39
+#define SYS_spawn      59
 #define SYS_exit       60
 #define SYS_waitpid    61
 #define SYS_terminate  62

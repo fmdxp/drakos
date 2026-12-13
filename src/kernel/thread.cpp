@@ -136,6 +136,7 @@ Thread::Thread(Process* parent, void (*entry_point)(), bool is_user,
     user_stack_error = UserStackBuildResult::Success;
     kernel_stack_base = 0;
     kernel_stack = 0;
+    syscall_user_rsp = 0;
     context = nullptr;
 
     if (!parent_process || !parent_process->retain()) {
@@ -419,6 +420,10 @@ extern "C" Context* scheduler_switch(Context* current_context) {
     CpuSchedulerState* cpu = current_cpu_state();
     if (!cpu || !cpu->enabled || !cpu->current || !cpu->idle || !current_context)
         return current_context;
+    Thread* outgoing = cpu->current;
+    if ((current_context->cs & 3) == 0 && outgoing->parent_process &&
+        outgoing->parent_process->is_user)
+        outgoing->syscall_user_rsp = smp_get_local_user_rsp();
     uint64_t flags = scheduler_lock();
 
     Thread* retired = cpu->retired;
@@ -525,8 +530,16 @@ extern "C" Context* scheduler_switch(Context* current_context) {
     uintptr_t selected_root = selected->parent_process
         ? selected->parent_process->page_table_phys : vmm_get_kernel_pml4();
     Context* selected_context = selected->context;
+    uintptr_t resume_user_rsp = (selected_context->cs & 3) == 0 &&
+        selected->parent_process && selected->parent_process->is_user
+        ? selected->syscall_user_rsp : 0;
     scheduler_unlock(flags);
     if (!selected_process_ready) panic("Scheduler selected a process that is not ready");
+
+    // SYSCALL stores the user RSP in a per-CPU GS slot. A syscall that yields
+    // may resume on a different CPU, so restore that thread's saved user RSP
+    // before its syscall entry path reaches SYSRET.
+    smp_set_local_user_rsp(resume_user_rsp);
 
     // Never spin with interrupts disabled on the VMM lock here: its owner may
     // be waiting for this CPU to acknowledge a TLB IPI. Mask the local timer,

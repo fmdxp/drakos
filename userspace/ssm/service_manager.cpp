@@ -197,10 +197,14 @@ bool parse_config(const char* text, size_t length, ServiceRegistry* output,
         if (diagnostic) diagnostic->error = ParseError::InvalidInput;
         return false;
     }
-    ServiceRegistry parsed;
-    registry_init(&parsed);
-    ServiceDefinition current;
-    initialize_definition(current);
+    // The full registry is intentionally caller-owned: an SSM process begins
+    // with a one-page user stack, so a temporary registry here would overflow
+    // that stack. Failed parses clear the destination to avoid exposing a
+    // partially populated service set.
+    registry_init(output);
+    ServiceRegistry& parsed = *output;
+    ServiceDefinition* current = &parsed.services[0].definition;
+    initialize_definition(*current);
     bool has_section = false;
     bool has_version = false;
     uint32_t line_number = 0;
@@ -209,18 +213,22 @@ bool parse_config(const char* text, size_t length, ServiceRegistry* output,
 
     auto fail = [&](ParseError error) {
         if (diagnostic) *diagnostic = {error, line_number};
+        registry_init(output);
         return false;
     };
     auto finish_section = [&]() -> ParseError {
         if (!has_section) return ParseError::None;
-        if (!complete_definition(current)) return ParseError::MissingRequiredField;
-        for (uint32_t i = 0; i < current.dependency_count; ++i) {
+        if (!complete_definition(*current)) return ParseError::MissingRequiredField;
+        for (uint32_t i = 0; i < current->dependency_count; ++i) {
             for (uint32_t j = 0; j < i; ++j)
-                if (equal(current.dependencies[i].service_id, current.dependencies[j].service_id))
+                if (equal(current->dependencies[i].service_id,
+                          current->dependencies[j].service_id))
                     return ParseError::InvalidValue;
         }
         if (parsed.count == MaxServices) return ParseError::CapacityExceeded;
-        parsed.services[parsed.count++] = {current, ServiceState::Registered, 0, 0, 0, false};
+        parsed.services[parsed.count].state = ServiceState::Registered;
+        ++parsed.count;
+        has_section = false;
         return ParseError::None;
     };
 
@@ -251,8 +259,9 @@ bool parse_config(const char* text, size_t length, ServiceRegistry* output,
             if (completed != ParseError::None) return fail(completed);
             if (parsed.count == MaxServices) return fail(ParseError::CapacityExceeded);
             if (find_service(parsed, id) >= 0) return fail(ParseError::DuplicateService);
-            initialize_definition(current);
-            if (!copy_string(current.id, sizeof(current.id), id))
+            current = &parsed.services[parsed.count].definition;
+            initialize_definition(*current);
+            if (!copy_string(current->id, sizeof(current->id), id))
                 return fail(ParseError::InvalidIdentifier);
             has_section = true;
             continue;
@@ -271,7 +280,7 @@ bool parse_config(const char* text, size_t length, ServiceRegistry* output,
             continue;
         }
         if (!has_section) return fail(ParseError::InvalidSection);
-        ParseError parsed_field = parse_field(current, key, value);
+        ParseError parsed_field = parse_field(*current, key, value);
         if (parsed_field != ParseError::None) return fail(parsed_field);
     }
 
@@ -286,11 +295,11 @@ bool parse_config(const char* text, size_t length, ServiceRegistry* output,
             if (!definition.dependencies[j].optional &&
                 find_service(parsed, definition.dependencies[j].service_id) < 0) {
                 if (diagnostic) *diagnostic = {ParseError::MissingRequiredDependency, line_number};
+                registry_init(output);
                 return false;
             }
         }
     }
-    *output = parsed;
     return true;
 }
 
@@ -362,7 +371,8 @@ bool valid_transition(ServiceState from, ServiceState to) {
         case ServiceState::Starting:
             return to == ServiceState::Running || to == ServiceState::Failed || to == ServiceState::Stopping;
         case ServiceState::Running:
-            return to == ServiceState::Stopping || to == ServiceState::Failed;
+            return to == ServiceState::Stopping || to == ServiceState::Stopped ||
+                   to == ServiceState::Failed;
         case ServiceState::Stopping:
             return to == ServiceState::Stopped || to == ServiceState::Failed;
         case ServiceState::Stopped:
@@ -374,10 +384,12 @@ bool valid_transition(ServiceState from, ServiceState to) {
 
 bool transition(ServiceRecord* service, ServiceState next) {
     if (!service || !valid_transition(service->state, next)) return false;
+    ServiceState previous = service->state;
     service->state = next;
-    if (next == ServiceState::Stopping || next == ServiceState::Stopped)
+    if (next == ServiceState::Stopping)
         service->intentional_stop = true;
-    else if (next == ServiceState::Starting)
+    else if (next == ServiceState::Starting ||
+             (next == ServiceState::Stopped && previous != ServiceState::Stopping))
         service->intentional_stop = false;
     return true;
 }

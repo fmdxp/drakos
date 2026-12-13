@@ -217,6 +217,7 @@ public:
     // Base address of the stack in Kernel mode
     uintptr_t kernel_stack;
     uintptr_t kernel_stack_base;
+    uintptr_t syscall_user_rsp;
 
     // Buffer for FPU/AVX512 state, 64-byte aligned
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(64)));

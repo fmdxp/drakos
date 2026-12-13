@@ -65,15 +65,42 @@ registration. The invalid-parent case verifies the propagated error, null
 output process, and cleanup of its test parent reference; it does not count all
 physical frames used during the ELF transaction.
 
+## Initial process and userspace spawn
+
+After kernel initialization, scheduler and SMP startup, and creation of
+essential kernel service threads, `kernel_main` opens `/sata/ssm.elf` through
+the VFS and calls `user_process_create_from_elf`. The process is published by
+the existing transactional launcher and receives `/sata/ssm.cfg` as its
+configuration argument. The initial process is the userspace System Service
+Manager (SSM), not a shell or desktop. Missing or invalid files and process
+creation failures are logged while the kernel remains available for diagnosis.
+
+Syscall 59, exposed as `spawn(path, argv, envp)` in libc, creates a direct child
+of the caller. The kernel copies the absolute VFS path and bounded
+argument/environment arrays from the caller's address space before loading the
+ELF. It uses the same process, ELF, user-stack, and scheduler publication
+transaction as the initial launcher. A failed spawn returns an error and does
+not publish a partial child. The returned PID can be monitored using the
+existing `waitpid`; a direct child can be stopped with `terminate`.
+
+SSM uses the existing policy parser and dependency plan. It waits for child
+termination through blocking `waitpid(-1, ...)`, records statuses, applies
+Never/OnFailure/Always restarts with bounded backoff, and stops services in
+reverse startup order on required failure or its QEMU shutdown path. The default
+configuration starts two small diagnostic workers; the QEMU fixture separately
+tests restart and failure behavior. See
+[system-service-manager.md](system-service-manager.md).
+
 ## Limits
 
-- This is a kernel-side preparation API; it is not exposed as a syscall and is
-  not invoked during normal boot.
-- The launcher remains a kernel API; normal boot does not start a userspace
-  process, and no syscall exposes process creation.
+- A general-purpose shell, login, and service privilege separation are not
+  implemented.
 - The one-page initial stack and fixed count/string/storage limits are
   intentionally bounded. Auxiliary-vector data currently contains only
   `AT_NULL`.
+- SSM startup/shutdown timeout fields are parsed but are not enforced. The
+  initial user process requires the FAT32 `/sata` mount and its
+  executable/configuration files; a missing file is recoverably reported.
 - The test program terminates through the existing fault-retirement test path;
   process exit is provided by the `exit` syscall and is documented in
   [process-lifecycle.md](process-lifecycle.md).

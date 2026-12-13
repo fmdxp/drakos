@@ -225,6 +225,18 @@ void smp_set_kernel_stack(uintptr_t stack) {
     __atomic_store_n(&s_cpus[index].kernel_rsp, stack, __ATOMIC_RELEASE);
 }
 
+uintptr_t smp_get_local_user_rsp() {
+    uint32_t index = smp_current_processor_index();
+    return index < s_cpu_count
+        ? __atomic_load_n(&s_cpus[index].user_rsp, __ATOMIC_ACQUIRE) : 0;
+}
+
+void smp_set_local_user_rsp(uintptr_t user_rsp) {
+    uint32_t index = smp_current_processor_index();
+    if (index < s_cpu_count)
+        __atomic_store_n(&s_cpus[index].user_rsp, user_rsp, __ATOMIC_RELEASE);
+}
+
 void smp_set_local_active_root(uintptr_t root_phys) {
     uint32_t index = smp_current_processor_index();
     if (index < s_cpu_count)

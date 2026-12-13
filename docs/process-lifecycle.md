@@ -4,7 +4,8 @@
 
 This documents user-process creation, execution, process-wide exit, controlled
 termination of direct children, parent-child relationships, and wait/reap.
-Userspace spawning and an initial userspace process are not provided.
+Initial userspace boot and direct-child spawning are provided; see
+`docs/user-process-launch.md` and `docs/system-service-manager.md`.
 
 ## Lifecycle
 
@@ -100,7 +101,8 @@ refer to a later process after PID reuse.
 
 `user_process_create_from_elf` accepts an optional parent Process. The caller
 still receives its creator reference. Kernel-created processes may omit a
-parent. This milestone does not add a spawn syscall.
+parent. Syscall 59 now uses this same API to create a caller-owned direct child;
+its bounded input-copy and error behavior are described below.
 
 The userspace syscall ABI assigns number 61 to `waitpid(pid, status*)`:
 
@@ -135,10 +137,10 @@ other owners (including a process-creation caller reference) must still release
 their references. A future init process may add adoption policy.
 
 The relationship lock serializes concurrent exits, termination requests,
-waiters, and reaps on SMP and is never held while a parent blocks. This does
-not add wait options, arbitrary cross-process signaling, global PID lookup, or
-process spawning. Termination is limited to direct children; there is no
-user/group privilege model.
+waiters, and reaps on SMP and is never held while a parent blocks. The API does
+not add wait options, arbitrary cross-process signaling, or global PID lookup.
+Termination is limited to direct children; there is no user/group privilege
+model.
 
 ## Creation transaction
 
@@ -266,5 +268,40 @@ failure and four-CPU scheduler tests, not exhaustive race proofs.
 Direct `scheduler_terminate_thread` still terminates one thread only; the
 userspace `exit` syscall and direct-child `terminate` syscall are process-wide.
 Dynamic ELF loading and
-command-line/environment construction exist, while userspace spawn and SSM
-integration remain later milestones.
+command-line/environment construction and userspace spawn are implemented.
+
+## Initial userspace and service lifecycle
+
+After kernel initcalls have initialized VFS/storage, the kernel enables
+syscalls, initializes SMP and the scheduler, releases application processors,
+and creates kernel service threads. It then opens `/sata/ssm.elf` through VFS
+and publishes it with the existing transactional
+`user_process_create_from_elf` path. Its arguments identify `/sata/ssm.cfg`;
+its initial stack uses the same validated System V AMD64 ABI as other launched
+user processes. Missing, invalid, or unpublishable initial userspace is
+reported to boot diagnostics and leaves the kernel running without a partial
+process.
+
+Syscall 59 (`spawn`) lets a user process create a direct child from a VFS ELF
+path. It validates and copies the path, argument vector, and environment vector
+from user memory before opening and loading the ELF. The kernel uses the
+existing process creation transaction and scheduler publication; it does not
+maintain a second process loader. Successful children are linked to the
+calling process and are therefore subject to the existing direct-child
+`waitpid` and `terminate` rules. The caller retains no raw kernel pointers into
+its user memory after the copying stage.
+
+The initial process is the SSM runtime. It loads its version 1 configuration
+from VFS, uses the existing dependency planner, launches eligible services
+with `spawn`, and blocks in `waitpid(-1, ...)` for child exits. It records
+statuses, applies the policy core's restart decisions and bounded backoff,
+and requests service termination in reverse dependency order during required
+failure or its test shutdown. See `docs/system-service-manager.md` for the
+configuration and runtime limitations.
+
+The syscall entry stores the user's RSP in a per-CPU GS slot. A syscall may
+block and resume on a different CPU, so the scheduler saves that slot in the
+outgoing user thread and restores the selected syscall context's value on the
+new CPU before `SYSRET`. This preserves the syscall return stack across
+migration; it does not change the existing process/address-space ownership or
+TLB rules.

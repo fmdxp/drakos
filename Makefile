@@ -85,9 +85,9 @@ LDFLAGS	=	-T linker.ld -nostdlib
 
 ## Targets ##
 
-.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack qemu-test-address-space
+.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure
 
-all: $(ISO)
+all: $(ISO) build_userspace
 
 $(BUILD)/%.o: %.cpp
 	@mkdir -p $(BUILD)
@@ -129,13 +129,20 @@ $(USB_IMG):
 	mcopy -o -i $@ build/USB.TXT ::/USB.TXT
 	@rm -f build/USB.TXT
 
-$(DISK_IMG):
+$(DISK_IMG): build_userspace
 	@echo "[drakos] Creating DISK image..."
+	rm -f $@
 	fallocate -l $(DISK_IMG_SIZE) $@ || dd if=/dev/zero of=$@ bs=1M count=512
 	mkfs.fat -F 32 $@
 	chmod 666 $@
 	@echo "Hello from drakos VFS!" > build/HELLO.TXT
 	mcopy -o -i $@ build/HELLO.TXT ::/HELLO.TXT
+	mcopy -o -i $@ userspace/ssm.elf ::/ssm.elf
+	mcopy -o -i $@ userspace/dia.elf ::/dia.elf
+	mcopy -o -i $@ userspace/chi.elf ::/chi.elf
+	mcopy -o -i $@ userspace/ret.elf ::/ret.elf
+	mcopy -o -i $@ userspace/bas.elf ::/bas.elf
+	mcopy -o -i $@ userspace/ssm/services.cfg ::/ssm.cfg
 	@rm -f build/HELLO.TXT
 	@echo "[drakos] Copying Intel BT Firmware..."
 	@find /usr/lib/firmware/intel -name "ibt-*.sfi.zst" ! -name "*-iml*" ! -name "*-pci*" ! -name "*-usb*" -exec bash -c 'for f; do base=$$(basename "$$f" .sfi.zst); short=$${base#ibt-}; short=$${short//-/}; short=$${short:0:8}; zstd -d -c -f -q "$$f" > "build/$$short.SFI"; mcopy -o -i $@ "build/$$short.SFI" ::/; done' _ {} + || true
@@ -225,6 +232,105 @@ qemu-test-address-space: $(ISO)
 	grep -q 'SMP AP syscall progress: PASS' "$$test_root/serial.log"; \
 	grep -q 'SMP concurrent process teardown: PASS' "$$test_root/serial.log"; \
 	grep -q 'SMP independent address spaces: PASS' "$$test_root/serial.log"
+
+qemu-test-userspace: $(ISO) build_userspace
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-user-test.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	sed 's/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose drakos.test=userspace/' limine.conf > "$$test_root/root/limine.conf"; \
+	xorriso -as mkisofs -R -r -J -V DRAKOS-USER-TEST --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/test.iso" >/dev/null 2>&1; \
+	truncate -s 64M "$$test_root/disk.img"; mkfs.fat -F 32 "$$test_root/disk.img" >/dev/null; \
+	mcopy -i "$$test_root/disk.img" userspace/ssm.elf ::/ssm.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/dia.elf ::/dia.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/chi.elf ::/chi.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/ret.elf ::/ret.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/bas.elf ::/bas.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/ssm/services-test.cfg ::/ssm.cfg; \
+	echo 'not an ELF executable' > "$$test_root/bad.elf"; \
+	mcopy -i "$$test_root/disk.img" "$$test_root/bad.elf" ::/bad.elf; \
+	set +e; timeout 12s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/test.iso" -m 256M -display none -serial "file:$$test_root/serial.log" -monitor none -no-reboot -device ahci,id=ahci -drive "file=$$test_root/disk.img,format=raw,if=none,id=disk" -device ide-hd,bus=ahci.0,drive=disk; qemu_status=$$?; set -e; \
+	if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/serial.log"; echo "QEMU userspace smoke exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	grep -q 'SMP: all reported CPUs online' "$$test_root/serial.log"; \
+	grep -q 'initial userspace: SSM process published' "$$test_root/serial.log"; \
+	grep -q 'SSM_RING3_STARTED' "$$test_root/serial.log"; \
+	grep -q 'SSM_RUNTIME_READY' "$$test_root/serial.log"; \
+	grep -q 'SSM_EXECUTABLE_MISSING id=missing' "$$test_root/serial.log"; \
+	grep -q 'SSM_SPAWN_FAILED id=broken status=-8' "$$test_root/serial.log"; \
+	grep -q 'SSM_RESTART id=retry attempt=1' "$$test_root/serial.log"; \
+	test "$$(grep -c 'SSM_EXIT id=retry status=7' "$$test_root/serial.log")" -eq 2; \
+	grep -q 'SSM_RESTART id=diag attempt=1' "$$test_root/serial.log"; \
+	grep -q 'RING3_DIAG_EXECUTED' "$$test_root/serial.log"; \
+	grep -q 'DEPENDENT_SERVICE_EXECUTED' "$$test_root/serial.log"; \
+	child_line=$$(grep -n 'SSM_STOP id=child ' "$$test_root/serial.log" | cut -d: -f1); \
+	base_line=$$(grep -n 'SSM_STOP id=base ' "$$test_root/serial.log" | cut -d: -f1); \
+	test "$$child_line" -lt "$$base_line"; \
+	grep -q 'SSM_SHUTDOWN_DONE' "$$test_root/serial.log"; \
+	grep -q 'SSM_ALL_SERVICES_STOPPED' "$$test_root/serial.log"; \
+	! grep -q 'SSM_RESTART id=child' "$$test_root/serial.log"; \
+	! grep -q 'SSM_RESTART id=base' "$$test_root/serial.log"; \
+	test "$$(grep -c 'SSM_SHUTDOWN_BEGIN' "$$test_root/serial.log")" -eq 1; \
+	grep -E 'initial userspace: SSM process published|SSM_RING3_STARTED|SSM_CONFIG_VALID|SSM_RUNNING id=|SSM_EXIT id=|SSM_RESTART id=|SSM_STOP id=|SSM_ALL_SERVICES_STOPPED' "$$test_root/serial.log"; \
+	echo 'Initial userspace and SSM runtime QEMU test: PASS'
+
+qemu-test-userspace-failures: $(ISO)
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-user-failures.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	truncate -s 64M "$$test_root/disk.img"; mkfs.fat -F 32 "$$test_root/disk.img" >/dev/null; \
+	echo 'not an ELF executable' > "$$test_root/bad.elf"; \
+	mcopy -i "$$test_root/disk.img" "$$test_root/bad.elf" ::/bad.elf; \
+	for mode in missing invalid; do \
+	  sed "s/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose drakos.test=userspace-$$mode/" limine.conf > "$$test_root/root/limine.conf"; \
+	  xorriso -as mkisofs -R -r -J -V DRAKOS-USER-FAIL --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/$$mode.iso" >/dev/null 2>&1; \
+	  set +e; timeout 8s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/$$mode.iso" -m 256M -display none -serial "file:$$test_root/$$mode.log" -monitor none -no-reboot -device ahci,id=ahci -drive "file=$$test_root/disk.img,format=raw,if=none,id=disk" -device ide-hd,bus=ahci.0,drive=disk; qemu_status=$$?; set -e; \
+	  if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/$$mode.log"; echo "QEMU initial userspace $$mode test exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	  if [ "$$mode" = missing ]; then grep -q 'initial userspace: executable is missing from /sata' "$$test_root/$$mode.log"; \
+	  else grep -q 'initial userspace: executable is not a valid supported ELF' "$$test_root/$$mode.log"; fi; \
+	done; \
+	echo 'Missing/invalid initial userspace QEMU tests: PASS'
+
+qemu-test-userspace-default: $(ISO) build_userspace
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-user-default.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	sed 's/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose/' limine.conf > "$$test_root/root/limine.conf"; \
+	xorriso -as mkisofs -R -r -J -V DRAKOS-USER-DEFAULT --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/default.iso" >/dev/null 2>&1; \
+	truncate -s 64M "$$test_root/disk.img"; mkfs.fat -F 32 "$$test_root/disk.img" >/dev/null; \
+	mcopy -i "$$test_root/disk.img" userspace/ssm.elf ::/ssm.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/bas.elf ::/bas.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/chi.elf ::/chi.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/ssm/services.cfg ::/ssm.cfg; \
+	set +e; timeout 8s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/default.iso" -m 256M -display none -serial "file:$$test_root/serial.log" -monitor none -no-reboot -device ahci,id=ahci -drive "file=$$test_root/disk.img,format=raw,if=none,id=disk" -device ide-hd,bus=ahci.0,drive=disk; qemu_status=$$?; set -e; \
+	if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/serial.log"; echo "QEMU default userspace smoke exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	grep -q 'initial userspace: SSM process published' "$$test_root/serial.log"; \
+	grep -q 'SSM_RING3_STARTED' "$$test_root/serial.log"; \
+	grep -q 'SSM_RUNNING id=base status=0' "$$test_root/serial.log"; \
+	grep -q 'SSM_RUNNING id=child status=0' "$$test_root/serial.log"; \
+	grep -q 'DEPENDENT_SERVICE_EXECUTED' "$$test_root/serial.log"; \
+	grep -E 'initial userspace: SSM process published|SSM_RING3_STARTED|SSM_CONFIG_VALID|SSM_RUNNING id=|DEPENDENT_SERVICE_EXECUTED' "$$test_root/serial.log"; \
+	echo 'Default initial userspace services QEMU test: PASS'
+
+qemu-test-ssm-required-failure: $(ISO) build_userspace
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-ssm-required.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	sed 's/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose/' limine.conf > "$$test_root/root/limine.conf"; \
+	xorriso -as mkisofs -R -r -J -V DRAKOS-SSM-REQUIRED --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/test.iso" >/dev/null 2>&1; \
+	truncate -s 64M "$$test_root/disk.img"; mkfs.fat -F 32 "$$test_root/disk.img" >/dev/null; \
+	mcopy -i "$$test_root/disk.img" userspace/ssm.elf ::/ssm.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/bas.elf ::/bas.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/chi.elf ::/chi.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/ssm/services-required-failure.cfg ::/ssm.cfg; \
+	set +e; timeout 8s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/test.iso" -m 256M -display none -serial "file:$$test_root/serial.log" -monitor none -no-reboot -device ahci,id=ahci -drive "file=$$test_root/disk.img,format=raw,if=none,id=disk" -device ide-hd,bus=ahci.0,drive=disk; qemu_status=$$?; set -e; \
+	if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/serial.log"; echo "QEMU required-service failure test exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	grep -q 'SSM_EXECUTABLE_MISSING id=required status=-2' "$$test_root/serial.log"; \
+	grep -q 'SSM_STOP id=child status=0' "$$test_root/serial.log"; \
+	grep -q 'SSM_STOP id=base status=0' "$$test_root/serial.log"; \
+	child_line=$$(grep -n 'SSM_STOP id=child ' "$$test_root/serial.log" | cut -d: -f1); \
+	base_line=$$(grep -n 'SSM_STOP id=base ' "$$test_root/serial.log" | cut -d: -f1); \
+	test "$$child_line" -lt "$$base_line"; \
+	grep -q 'SSM_ALL_SERVICES_STOPPED' "$$test_root/serial.log"; \
+	echo 'Required service failure and rollback QEMU test: PASS'
 
 debug: $(ISO) images seed_disk
 	qemu-system-x86_64 \

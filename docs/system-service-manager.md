@@ -1,131 +1,127 @@
 # drakos System Service Manager
 
-## Current status
+## Runtime status
 
-The current implementation is a userspace-consumable, freestanding C++ policy
-core. It parses service definitions, validates dependencies, computes a
-deterministic startup order, gates startup on required dependencies, validates
-lifecycle transitions, and calculates bounded restart decisions and delays.
-It does not start or supervise processes. No kernel policy has been added.
+The SSM policy core is also used by the freestanding userspace runtime in
+`userspace/ssm/main.cpp`. At boot, the kernel opens `/sata/ssm.elf` through the
+VFS, creates the initial process with `user_process_create_from_elf`, supplies
+`/sata/ssm.cfg` as its argument, and publishes its first thread after scheduler
+and SMP initialization. The SSM itself runs in Ring 3 and is the parent of the
+service processes it starts.
 
-The runtime blockers found during the architecture review are:
+SSM loads the configuration from VFS, uses the existing parser and dependency
+planner, opens each executable to check that it is available, and launches it
+through syscall 59 (`spawn`). The kernel spawn path uses the existing
+transactional ELF process launcher and copies bounded path, argument, and
+environment data from the caller before loading. Each spawned process is a
+direct child, so SSM can block in `waitpid(-1, ...)`, collect its exit status,
+and apply policy without polling or holding an SSM lock. Restarted processes
+replace the PID recorded for that service.
 
-- The syscall interface has no userspace process spawn or exec operation. A
-  kernel-side API can now prepare an ELF process and publish its first user
-  thread, but the normal boot path and userspace cannot invoke it.
-- The normal boot path does not create an initial userspace process. The
-  ELF loader is not connected to process or thread creation.
-- Process termination does not preserve an exit status for a parent to collect;
-  there is no wait/reap or child-exit notification API.
-- There is no userspace process termination request API for controlled stop or
-  shutdown timeouts.
-- No IPC channel or service-discovery interface is available to userspace.
-- Filesystem availability depends on device initialization and mounts; there is
-  no defined guaranteed service-configuration location at boot.
+The default configuration starts two diagnostic workers: `base` prints a
+startup line and remains active; `child` depends on `base`, prints its own
+startup line, and remains active. This keeps the initial SSM process alive as
+the service monitor. `services-test.cfg` is a QEMU fixture that additionally
+exercises a successful diagnostic exit, `Always` and `OnFailure` restart,
+optional missing/invalid executables, and controlled shutdown. It is not
+installed as the default configuration.
 
-As a result, configuration, ordering, and policy tests are host tests. They do
-not establish process management or service runtime behavior in the kernel.
+## Configuration version 1
 
-## Version 1 configuration
-
-Configuration is line based. Blank lines and lines whose first non-space
-character is `#` are ignored. Values may be unquoted or double-quoted; quoted
-values support `\\` and `\"` escapes. The parser has fixed capacities
-documented in `userspace/ssm/service_manager.hpp` and rejects unknown keys,
-unsupported versions, malformed values, missing required services, and
-over-capacity definitions.
+The file is line based. Blank lines and lines whose first non-space character
+is `#` are ignored. Values may be unquoted or double-quoted; quoted values
+support `\\` and `\"` escapes. The parser has fixed capacities documented in
+`userspace/ssm/service_manager.hpp` and rejects unknown keys, unsupported
+versions, malformed values, missing required services, and over-capacity
+definitions.
 
 ```ini
 version = 1
 
-[service storage]
-name = "Storage Service"
-exec = /system/services/storage.drk
-restart = on-failure
-restart-limit = 5
-restart-backoff-ms = 250
-restart-backoff-max-ms = 30000
-startup-timeout-ms = 5000
-shutdown-timeout-ms = 3000
+[service base]
+name = "Initial diagnostic worker"
+exec = /sata/bas.elf
+restart = never
 
-[service logger]
-name = "System Logger"
-exec = /system/services/logger.drk
-arg = --system
-env = LOG_LEVEL=info
-restart = always
-
-[service shell]
-name = "System Shell"
-exec = /system/services/shell.drk
-depends = !storage
-depends = ?logger
-optional = true
+[service child]
+name = "Dependent diagnostic worker"
+exec = /sata/chi.elf
+depends = !base
 restart = never
 ```
 
 `depends = !id` declares a required dependency; `depends = ?id` declares an
-optional dependency. Required dependencies must exist in the configuration and
-must be in `Running` state before the dependent service is eligible to start.
-A required dependency in `Failed` or `Stopped` state blocks the dependent.
-Optional dependencies do not gate startup; present optional dependencies are
-still ordered before the dependent in the static startup plan. A dependency
-cycle is rejected. The plan is deterministic and preserves registration order
-among services whose dependencies permit them to start.
+optional dependency. Required dependencies must exist and be in `Running`
+state before a dependent can start. Cycles and unresolved required
+dependencies make planning fail. The startup plan is deterministic and
+preserves registration order when dependencies allow it.
 
-Restart policies are `never`, `on-failure`, and `always`. Intentional stops do
-not request a restart. `restart-limit` bounds retries and the delay doubles
-from `restart-backoff-ms` up to `restart-backoff-max-ms`. The policy helpers
-only calculate decisions; a runtime must provide timers and process exit
-events before these rules can supervise a real process.
+Each service may contain `arg = value` and `env = NAME=value` entries. The
+runtime passes those values to `spawn` as `argv` and `envp`; the executable path
+is also `argv[0]`. Executable paths are VFS paths. Missing files and ELF load
+errors are reported as service startup failures. `optional = true` prevents an
+optional service's startup or runtime failure from stopping unrelated
+services. A required service failure initiates shutdown of already-started
+services and makes SSM exit with an error.
 
-## Lifecycle policy
+Restart policies are `never`, `on-failure`, and `always`. An intentional stop
+does not restart. `restart-limit` bounds retries and the delay doubles from
+`restart-backoff-ms` up to `restart-backoff-max-ms`. Restart decisions and
+delays come from the tested policy core. The runtime has no independent timer
+or event thread: it uses the supported blocking `waitpid` syscall and
+`nanosleep` backoff.
 
-Allowed transitions are validated by the policy core:
+## Failure and shutdown behavior
 
-```text
-Registered -> WaitingForDependencies -> Starting -> Running
-      |                 |                |          |
-      +-> Stopped       +-> Failed       +-> Failed  +-> Stopping
-                                                        |
-                                                     Stopped
-```
+If the initial SSM file is missing, invalid, or cannot be published, the
+kernel logs a user-readable diagnostic and continues in the initialized kernel
+state without a partially published process. SSM configuration read, parse,
+or dependency-plan failures are logged in Ring 3 and cause SSM to exit with a
+nonzero status. Optional service failures are recorded and the remaining
+eligible services continue. A required startup failure or exhausted required
+restart policy stops active services.
 
-`Failed` and `Stopped` records may return to `Starting` for an explicit retry.
-Illegal transitions are rejected. This state model currently has no event loop,
-timeouts, process references, or asynchronous shutdown implementation.
+Shutdown walks the computed startup plan in reverse. For each running direct
+child it uses the existing `terminate(pid, status)` request and blocks in
+`waitpid(pid, ...)` before moving to the next service. The intentional-stop
+state suppresses restart policy. The shutdown guard makes repeated internal
+shutdown requests idempotent. This is a process-level shutdown path, not a
+power-management or reboot facility.
 
-## Build and tests
+## Tests and SMP scope
 
-Run the host-side parser and policy tests with:
+`make test-ssm` tests parsing, duplicate identifiers, dependency validation and
+ordering, lifecycle transitions, restart decisions, retry limits, and capped
+backoff. `make qemu-test-userspace` boots with four virtual CPUs and an AHCI
+FAT32 disk containing the initial executable, service executables, test
+configuration, and invalid ELF fixture. It checks Ring 3 SSM execution,
+service process creation, missing/invalid service handling, dependency worker
+execution, observed exit statuses, restart, reverse-order termination, and
+reaping. `make qemu-test-userspace-default` checks the default persistent
+service set; `make qemu-test-userspace-failures` checks missing and invalid
+initial SSM executables; and `make qemu-test-ssm-required-failure` checks
+required startup failure and reverse-order cleanup. Kernel SMP runtime checks
+are covered separately by `make qemu-test-address-space`.
 
-```sh
-make test-ssm
-```
+The SSM runtime is single-threaded; service state is owned by that one event
+loop. Scheduler, process termination, wait/reap, address-space lifetime, and
+cross-CPU thread retirement use the kernel's existing SMP synchronization.
+The four-CPU test exercises simultaneous service activity and blocked waits,
+but it is not an exhaustive concurrency proof and does not instrument the CPU
+on which every service ran.
 
-The tests cover parsing, duplicate identifiers, missing required dependencies,
-dependency ordering and cycles, required-dependency startup gating, lifecycle
-transitions, restart policy, retry limits, and capped backoff. They do not
-simulate or claim kernel process execution. The SSM source can also be compiled
-with the project's freestanding cross-compiler flags; it is not linked into a
-bootable SSM executable yet.
+## Limits
 
-## Incremental runtime prerequisites
-
-The safe implementation order is:
-
-1. Add a kernel-supported initial userspace process and a userspace spawn API
-   with validated executable path, arguments, and environment.
-2. Retain process exit status and add wait/reap plus child-exit notification;
-   define process references and cleanup ownership.
-3. Add controlled process termination and timeout semantics.
-4. Establish a boot-time service configuration source that is available before
-   services depending on mounted storage are launched.
-5. Add a minimal userspace IPC primitive and service discovery/status protocol.
-6. Build the SSM executable on the policy core, integrate it as the initial
-   userspace process, then add QEMU tests for multiple processes, dependencies,
-   failure detection/restart, shutdown, and resource cleanup.
-
-No ADR or architecture-document directory existed when this milestone began;
-this document records the current SSM design and blockers. The roadmap tracks
-the remaining kernel and runtime work.
+- There is no shell, user login, IPC service discovery, or graphical session.
+- The initial user process is the SSM itself; the kernel does not provide a
+  separate init process that supervises SSM.
+- The default workers are small diagnostics, not production system services.
+- Service startup and shutdown timeout fields are parsed by the policy core
+  but are not enforced by this runtime.
+- A persistent required-service failure shuts down managed services and exits
+  SSM; there is no fallback shell or recovery userspace.
+- Storage is required for `/sata/ssm.elf`, its configuration, and service
+  executables. If the device or mount is unavailable, the kernel remains
+  operational and reports the missing initial executable.
+- The syscall currently launches VFS paths available to the caller; there is
+  no executable permission model or service privilege separation.

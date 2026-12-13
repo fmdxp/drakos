@@ -26,6 +26,8 @@
 #include "pmm.hpp"
 #include "kernel/panic.hpp"
 #include "kernel/smp.hpp"
+#include "kernel/user_process.hpp"
+#include "kernel/user_stack.hpp"
 #include "cpu.hpp"
 #include <stddef.h>
 
@@ -60,6 +62,44 @@ static bool copy_user_string(uintptr_t address, char* output, size_t capacity) {
     return false;
 }
 
+struct SpawnArgumentCopy {
+    char executable[256];
+    char strings[USER_PROCESS_MAX_STRINGS_SIZE];
+    const char* argv[USER_PROCESS_MAX_ARGUMENTS + 1];
+    const char* envp[USER_PROCESS_MAX_ENVIRONMENT + 1];
+    size_t string_bytes;
+    size_t argc;
+    size_t envc;
+};
+
+static bool copy_user_vector(uintptr_t vector, const char** output, size_t capacity,
+                             char* storage, size_t storage_capacity,
+                             size_t& storage_used, size_t& output_count) {
+    output_count = 0;
+    if (!vector) return true;
+    for (size_t i = 0; i <= capacity; ++i) {
+        if (vector > UINTPTR_MAX - i * sizeof(uintptr_t) ||
+            !user_range_access(vector + i * sizeof(uintptr_t), sizeof(uintptr_t), false))
+            return false;
+        uintptr_t string_address = reinterpret_cast<const uintptr_t*>(vector)[i];
+        if (!string_address) return true;
+        if (i == capacity || storage_used >= storage_capacity) return false;
+        size_t remaining = storage_capacity - storage_used;
+        char* destination = storage + storage_used;
+        if (!copy_user_string(string_address, destination, remaining)) return false;
+        size_t length = 0;
+        while (destination[length]) ++length;
+        ++length;
+        output[i] = destination;
+        output_count = i + 1;
+        storage_used += length;
+    }
+    return false;
+}
+
+static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address,
+                                  uintptr_t envp_address);
+
 static Process* current_user_process() {
     Thread* current = scheduler_get_current_thread();
     if (!current || !current->parent_process || !current->parent_process->is_user)
@@ -80,6 +120,83 @@ public:
 private:
     Process* process_;
 };
+
+static bool write_user_console(uintptr_t address, size_t length) {
+    Process* process = current_user_process();
+    UserMappingGuard mapping_guard(process);
+    if (!user_range_access(address, length, false)) return false;
+    char chunk[512];
+    while (length) {
+        size_t count = length < sizeof(chunk) - 1 ? length : sizeof(chunk) - 1;
+        for (size_t i = 0; i < count; ++i)
+            chunk[i] = reinterpret_cast<const char*>(address)[i];
+        chunk[count] = 0;
+        if (g_vga) g_vga->write(chunk);
+        address += count;
+        length -= count;
+    }
+    return true;
+}
+
+static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address,
+                                  uintptr_t envp_address) {
+    Process* parent = current_user_process();
+    if (!parent) return -EPERM;
+    SpawnArgumentCopy copy{};
+    {
+        UserMappingGuard mapping_guard(parent);
+        if (!copy_user_string(path_address, copy.executable, sizeof(copy.executable)))
+            return -EFAULT;
+        if (copy.executable[0] != '/') return -EINVAL;
+        if (!copy_user_vector(argv_address, copy.argv, USER_PROCESS_MAX_ARGUMENTS,
+                              copy.strings, sizeof(copy.strings), copy.string_bytes, copy.argc) ||
+            !copy_user_vector(envp_address, copy.envp, USER_PROCESS_MAX_ENVIRONMENT,
+                              copy.strings, sizeof(copy.strings), copy.string_bytes, copy.envc))
+            return -EINVAL;
+    }
+
+    VFS::FileObject* file = vfs_open_file(copy.executable, VFS_O_READ);
+    if (!file) return -ENOENT;
+    uint64_t file_size = file->size();
+    if (!file_size || file_size > UINT32_MAX) {
+        file->release();
+        return -ENOEXEC;
+    }
+    const UserProcessArguments arguments{copy.argv, copy.argc, copy.envp, copy.envc};
+    UserProcessImage image{};
+    UserProcessCreateResult result = user_process_create_from_elf(
+        *file, 0, file_size, &image, &arguments, parent);
+    file->release();
+    if (result.error != UserProcessCreateError::Success || !image.process) {
+        switch (result.error) {
+            case UserProcessCreateError::InvalidArgument:
+            case UserProcessCreateError::InvalidParent:
+            case UserProcessCreateError::InvalidArguments:
+                return -EINVAL;
+            case UserProcessCreateError::ElfLoadFailed:
+                return -ENOEXEC;
+            case UserProcessCreateError::ProcessCreationFailed:
+            case UserProcessCreateError::ThreadAllocationFailed:
+                return -ENOMEM;
+            case UserProcessCreateError::SchedulerPublicationFailed:
+                return -EAGAIN;
+            case UserProcessCreateError::CleanupFailed:
+                return -EIO;
+            case UserProcessCreateError::ThreadInitializationFailed:
+            case UserProcessCreateError::InvalidThreadContext:
+            case UserProcessCreateError::ArgumentLimitExceeded:
+            case UserProcessCreateError::ArgumentStorageExceeded:
+                return -EINVAL;
+            case UserProcessCreateError::Success:
+                break;
+        }
+        return -EIO;
+    }
+    uint64_t child_pid = image.process->pid;
+    if (image.process->release() != ProcessResult::Success)
+        panic("Spawned process creator reference could not be released");
+    return static_cast<int64_t>(child_pid);
+}
 
 static VFS::FileObject* acquire_user_file(uint64_t handle, uint32_t rights) {
     if (handle > INT32_MAX) return nullptr;
@@ -106,6 +223,10 @@ extern "C" void syscall_handler(SyscallFrame* frame) {
     int64_t ret = -ENOSYS;
     
     switch (frame->num) {
+        case 59: // spawn (absolute executable path, NULL-terminated argv, envp)
+            ret = spawn_user_process(frame->rdi, frame->rsi, frame->rdx);
+            break;
+
         case 0: // read (fd, buf, count)
             if (frame->rdx > UINT32_MAX || !user_range_access(frame->rsi, frame->rdx, true)) ret = -EFAULT;
             else if (frame->rdi == 0) ret = 0; // EOF on stdin
@@ -119,14 +240,8 @@ extern "C" void syscall_handler(SyscallFrame* frame) {
         case 1: // write (fd, buf, count)
             if (frame->rdx > UINT32_MAX || !user_range_access(frame->rsi, frame->rdx, false)) ret = -EFAULT;
             else if (frame->rdi == 1 || frame->rdi == 2) {
-                if (g_vga) {
-                    const char* buf = (const char*)frame->rsi;
-                    for (uint32_t i = 0; i < frame->rdx; i++) {
-                        char c[2] = { buf[i], 0 };
-                        g_vga->write(c);
-                    }
-                }
-                ret = frame->rdx;
+                ret = write_user_console(frame->rsi, static_cast<size_t>(frame->rdx))
+                    ? static_cast<int64_t>(frame->rdx) : -EFAULT;
             } else if (frame->rdi > 2) {
                 VFS::FileObject* file = acquire_user_file(frame->rdi, HANDLE_RIGHT_WRITE);
                 if (!file) ret = -EBADF;

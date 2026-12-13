@@ -71,6 +71,25 @@ extern "C" void isr_239();
 // Global system tick counter
 volatile uint64_t g_system_ticks = 0;
 
+static void write_fault_address(const char* label, uintptr_t value) {
+    static constexpr char digits[] = "0123456789ABCDEF";
+    char text[32] = {};
+    size_t used = 0;
+    while (label && *label && used + 1 < sizeof(text)) text[used++] = *label++;
+    text[used++] = '0';
+    text[used++] = 'x';
+    bool started = false;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        uint8_t nibble = static_cast<uint8_t>((value >> shift) & 0xF);
+        if (nibble || started || shift == 0) {
+            text[used++] = digits[nibble];
+            started = true;
+        }
+    }
+    text[used] = 0;
+    if (g_vga) g_vga->write(text);
+}
+
 // The central C++ interrupt handler called by isr_stubs.S
 extern "C" void isr_handler(Context* ctx) {
     if (ctx->int_no < 32) {
@@ -102,7 +121,14 @@ extern "C" void isr_handler(Context* ctx) {
                 for(int j=0; j<i/2; j++) { char t=buf[j]; buf[j]=buf[i-1-j]; buf[i-1-j]=t; }
                 buf[i] = '\0';
                 g_vga->write(buf);
-                g_vga->write("] Thread killed.\n");
+                g_vga->write("]");
+                if (ctx->int_no == 14) {
+                    g_vga->write(" CR2=");
+                    write_fault_address("", fault_address);
+                    g_vga->write(" RIP=");
+                    write_fault_address("", ctx->rip);
+                }
+                g_vga->write(" Thread killed.\n");
             }
             // Block the faulting thread so scheduler won't schedule it again
             Thread* t = scheduler_get_current_thread();

@@ -10,9 +10,17 @@ int putchar(int c) {
 }
 
 int puts(const char* s) {
-    write(1, s, strlen(s));
-    char newline = '\n';
-    write(1, &newline, 1);
+    size_t length = strlen(s);
+    char line[512];
+    if (length + 1 < sizeof(line)) {
+        memcpy(line, s, length);
+        line[length] = '\n';
+        write(1, line, length + 1);
+    } else {
+        write(1, s, length);
+        char newline = '\n';
+        write(1, &newline, 1);
+    }
     return 0;
 }
 
