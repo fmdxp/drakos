@@ -85,7 +85,7 @@ LDFLAGS	=	-T linker.ld -nostdlib
 
 ## Targets ##
 
-.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack test-ipc qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure qemu-test-ipc
+.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack test-ipc qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure qemu-test-ipc qemu-test-ipc-userspace
 
 all: $(ISO) build_userspace
 
@@ -346,6 +346,21 @@ qemu-test-ipc: $(ISO)
 	grep -q 'IPC close wakeup and reference cleanup: PASS' "$$test_root/serial.log"; \
 	grep -q 'IPC blocked-process termination cleanup: PASS' "$$test_root/serial.log"; \
 	echo 'Four-CPU IPC runtime QEMU test: PASS'
+
+qemu-test-ipc-userspace: $(ISO) build_userspace
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-ipc-user-test.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	sed 's/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose drakos.test=ipc-userspace/' limine.conf > "$$test_root/root/limine.conf"; \
+	xorriso -as mkisofs -R -r -J -V DRAKOS-IPC-USER-TEST --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/test.iso" >/dev/null 2>&1; \
+	truncate -s 64M "$$test_root/disk.img"; mkfs.fat -F 32 "$$test_root/disk.img" >/dev/null; \
+	mcopy -i "$$test_root/disk.img" userspace/ipc_parent.elf ::/ipcpar.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/ipc_child.elf ::/ipcchd.elf; \
+	set +e; timeout 12s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/test.iso" -m 256M -display none -serial "file:$$test_root/serial.log" -monitor none -no-reboot -device ahci,id=ahci -drive "file=$$test_root/disk.img,format=raw,if=none,id=disk" -device ide-hd,bus=ahci.0,drive=disk; qemu_status=$$?; set -e; \
+	if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/serial.log"; echo "QEMU IPC userspace test exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	cat "$$test_root/serial.log"; \
+	grep -q 'IPC_USERSPACE_PASS' "$$test_root/serial.log"; \
+	echo 'Four-CPU Ring 3 IPC communication QEMU test: PASS'
 
 debug: $(ISO) images seed_disk
 	qemu-system-x86_64 \

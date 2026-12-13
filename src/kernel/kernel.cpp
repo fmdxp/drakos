@@ -97,8 +97,12 @@ static bool command_line_has_token(const char* command_line, const char* request
 
 static void start_initial_userspace(const char* command_line) {
     bool test_boot = command_line_has_token(command_line, "drakos.test=userspace");
+    bool ipc_userspace_test = command_line_has_token(command_line,
+        "drakos.test=ipc-userspace");
     const char* executable = "/sata/ssm.elf";
-    if (command_line_has_token(command_line, "drakos.test=userspace-missing"))
+    if (command_line_has_token(command_line, "drakos.test=ipc-userspace"))
+        executable = "/sata/ipcpar.elf";
+    else if (command_line_has_token(command_line, "drakos.test=userspace-missing"))
         executable = "/sata/missing.elf";
     else if (command_line_has_token(command_line, "drakos.test=userspace-invalid"))
         executable = "/sata/bad.elf";
@@ -125,7 +129,9 @@ static void start_initial_userspace(const char* command_line) {
         return;
     }
 
-    boot_diagnostics_write("initial userspace: SSM process published\n");
+    boot_diagnostics_write(ipc_userspace_test
+        ? "initial userspace: IPC test process published\n"
+        : "initial userspace: SSM process published\n");
     if (image.process->release() != ProcessResult::Success)
         panic("Initial userspace creator reference could not be released");
 }

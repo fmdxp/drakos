@@ -27,9 +27,14 @@
 #include "kernel/panic.hpp"
 #include "kernel/smp.hpp"
 #include "kernel/user_process.hpp"
+#include "kernel/ipc.hpp"
 #include "kernel/user_stack.hpp"
 #include "cpu.hpp"
 #include <stddef.h>
+
+#define EPIPE 32
+#define EMSGSIZE 90
+#define EALREADY 114
 
 extern volatile uint64_t g_system_ticks;
 
@@ -98,7 +103,9 @@ static bool copy_user_vector(uintptr_t vector, const char** output, size_t capac
 }
 
 static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address,
-                                  uintptr_t envp_address);
+                                  uintptr_t envp_address,
+                                  bool inherit_endpoint = false,
+                                  uint64_t inherited_endpoint_handle = 0);
 
 static Process* current_user_process() {
     Thread* current = scheduler_get_current_thread();
@@ -121,6 +128,18 @@ private:
     Process* process_;
 };
 
+class KernelObjectGuard {
+public:
+    explicit KernelObjectGuard(KernelObject* object = nullptr) : object_(object) {}
+    ~KernelObjectGuard() { if (object_) object_->release(); }
+    KernelObject* get() const { return object_; }
+    void reset(KernelObject* object) { if (object_) object_->release(); object_ = object; }
+    KernelObjectGuard(const KernelObjectGuard&) = delete;
+    KernelObjectGuard& operator=(const KernelObjectGuard&) = delete;
+private:
+    KernelObject* object_;
+};
+
 static bool write_user_console(uintptr_t address, size_t length) {
     Process* process = current_user_process();
     UserMappingGuard mapping_guard(process);
@@ -139,9 +158,21 @@ static bool write_user_console(uintptr_t address, size_t length) {
 }
 
 static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address,
-                                  uintptr_t envp_address) {
+                                  uintptr_t envp_address,
+                                  bool inherit_endpoint,
+                                  uint64_t inherited_endpoint_handle) {
     Process* parent = current_user_process();
     if (!parent) return -EPERM;
+    KernelObjectGuard inherited_endpoint;
+    if (inherit_endpoint) {
+        if (inherited_endpoint_handle > INT32_MAX) return -EBADF;
+        KernelObject* acquired_endpoint = parent->handles.acquire(
+            static_cast<int32_t>(inherited_endpoint_handle),
+            KernelObjectType::IpcEndpoint,
+            HANDLE_RIGHT_DUPLICATE | HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
+        if (!acquired_endpoint) return -EBADF;
+        inherited_endpoint.reset(acquired_endpoint);
+    }
     SpawnArgumentCopy copy{};
     {
         UserMappingGuard mapping_guard(parent);
@@ -165,7 +196,7 @@ static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address
     const UserProcessArguments arguments{copy.argv, copy.argc, copy.envp, copy.envc};
     UserProcessImage image{};
     UserProcessCreateResult result = user_process_create_from_elf(
-        *file, 0, file_size, &image, &arguments, parent);
+        *file, 0, file_size, &image, &arguments, parent, inherited_endpoint.get());
     file->release();
     if (result.error != UserProcessCreateError::Success || !image.process) {
         switch (result.error) {
@@ -178,6 +209,8 @@ static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address
             case UserProcessCreateError::ProcessCreationFailed:
             case UserProcessCreateError::ThreadAllocationFailed:
                 return -ENOMEM;
+            case UserProcessCreateError::InheritedHandleInstallFailed:
+                return -EMFILE;
             case UserProcessCreateError::SchedulerPublicationFailed:
                 return -EAGAIN;
             case UserProcessCreateError::CleanupFailed:
@@ -196,6 +229,124 @@ static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address
     if (image.process->release() != ProcessResult::Success)
         panic("Spawned process creator reference could not be released");
     return static_cast<int64_t>(child_pid);
+}
+
+static int64_t ipc_create_user_endpoint() {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    IpcEndpoint* endpoint = ipc_endpoint_create();
+    if (!endpoint) return -ENOMEM;
+    constexpr uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE |
+        HANDLE_RIGHT_DUPLICATE | HANDLE_RIGHT_ADMIN;
+    int32_t handle = process->handles.install(endpoint, rights);
+    endpoint->release();
+    return handle < 0 ? -EMFILE : handle;
+}
+
+static int64_t ipc_send_user_message(uint64_t raw_handle, uintptr_t user_message,
+                                     uint64_t size) {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    if (raw_handle > INT32_MAX) return -EBADF;
+    if (size > IPC_MAX_MESSAGE_SIZE) return -EMSGSIZE;
+    KernelObjectGuard object(process->handles.acquire(static_cast<int32_t>(raw_handle),
+        KernelObjectType::IpcEndpoint, HANDLE_RIGHT_WRITE));
+    if (!object.get()) return -EBADF;
+
+    uint8_t message[IPC_MAX_MESSAGE_SIZE];
+    if (size) {
+        UserMappingGuard mapping_guard(process);
+        if (!user_range_access(user_message, size, false)) return -EFAULT;
+        const auto* source = reinterpret_cast<const uint8_t*>(user_message);
+        for (uint64_t i = 0; i < size; ++i) message[i] = source[i];
+    }
+    IpcResult result = static_cast<IpcEndpoint*>(object.get())->send(message, size);
+    switch (result) {
+        case IpcResult::Success: return 0;
+        case IpcResult::MessageTooLarge: return -EMSGSIZE;
+        case IpcResult::QueueFull: return -EAGAIN;
+        case IpcResult::EndpointClosed:
+        case IpcResult::AlreadyClosed: return -EPIPE;
+        case IpcResult::SchedulerUnavailable: return -EAGAIN;
+        case IpcResult::InvalidArgument: return -EINVAL;
+        case IpcResult::BufferTooSmall:
+        case IpcResult::WouldBlock: return -EIO;
+    }
+    return -EIO;
+}
+
+static int64_t ipc_receive_user_message(uint64_t raw_handle, uintptr_t user_buffer,
+                                        uint64_t capacity, uintptr_t user_size_out) {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    if (raw_handle > INT32_MAX) return -EBADF;
+    if (capacity > IPC_MAX_MESSAGE_SIZE) return -EINVAL;
+    if (!user_size_out) return -EFAULT;
+    {
+        UserMappingGuard mapping_guard(process);
+        if (!user_range_access(user_size_out, sizeof(size_t), true) ||
+            !user_range_access(user_buffer, capacity, true)) return -EFAULT;
+        if (capacity && user_buffer < user_size_out + sizeof(size_t) &&
+            user_size_out < user_buffer + capacity) return -EINVAL;
+    }
+    KernelObject* object = process->handles.acquire(static_cast<int32_t>(raw_handle),
+        KernelObjectType::IpcEndpoint, HANDLE_RIGHT_READ);
+    if (!object) return -EBADF;
+
+    uint8_t message[IPC_MAX_MESSAGE_SIZE];
+    size_t message_size = 0;
+    IpcResult result = static_cast<IpcEndpoint*>(object)->receive_with_reference(
+        message, capacity, &message_size, true);
+    {
+        UserMappingGuard mapping_guard(process);
+        if (!user_range_access(user_size_out, sizeof(size_t), true) ||
+            ((result == IpcResult::Success || result == IpcResult::BufferTooSmall) &&
+             !user_range_access(user_buffer,
+                 result == IpcResult::Success ? message_size : 0, true)))
+            return -EFAULT;
+        *reinterpret_cast<size_t*>(user_size_out) = message_size;
+        if (result == IpcResult::Success) {
+            auto* destination = reinterpret_cast<uint8_t*>(user_buffer);
+            for (size_t i = 0; i < message_size; ++i) destination[i] = message[i];
+            return static_cast<int64_t>(message_size);
+        }
+    }
+    switch (result) {
+        case IpcResult::BufferTooSmall: return -EMSGSIZE;
+        case IpcResult::WouldBlock: return -EAGAIN;
+        case IpcResult::EndpointClosed: return -EPIPE;
+        case IpcResult::SchedulerUnavailable: return -EAGAIN;
+        case IpcResult::InvalidArgument: return -EINVAL;
+        case IpcResult::MessageTooLarge:
+        case IpcResult::QueueFull:
+        case IpcResult::AlreadyClosed: return -EIO;
+        case IpcResult::Success: return static_cast<int64_t>(message_size);
+    }
+    return -EIO;
+}
+
+static int64_t ipc_shutdown_user_endpoint(uint64_t raw_handle) {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    if (raw_handle > INT32_MAX) return -EBADF;
+    KernelObjectGuard object(process->handles.acquire(static_cast<int32_t>(raw_handle),
+        KernelObjectType::IpcEndpoint, HANDLE_RIGHT_ADMIN));
+    if (!object.get()) return -EBADF;
+    IpcResult result = static_cast<IpcEndpoint*>(object.get())->close();
+    switch (result) {
+        case IpcResult::Success: return 0;
+        case IpcResult::AlreadyClosed: return -EALREADY;
+        case IpcResult::EndpointClosed: return -EPIPE;
+        default: return -EINVAL;
+    }
+}
+
+static int64_t ipc_take_inherited_user_endpoint() {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    int32_t handle = __atomic_exchange_n(&process->inherited_ipc_handle, -1,
+                                         __ATOMIC_ACQ_REL);
+    return handle < 0 ? -ENOENT : handle;
 }
 
 static VFS::FileObject* acquire_user_file(uint64_t handle, uint32_t rights) {
@@ -225,6 +376,32 @@ extern "C" void syscall_handler(SyscallFrame* frame) {
     switch (frame->num) {
         case 59: // spawn (absolute executable path, NULL-terminated argv, envp)
             ret = spawn_user_process(frame->rdi, frame->rsi, frame->rdx);
+            break;
+
+        case 200: // ipc_endpoint_create()
+            ret = ipc_create_user_endpoint();
+            break;
+
+        case 201: // ipc_send(handle, message, size)
+            ret = ipc_send_user_message(frame->rdi, frame->rsi, frame->rdx);
+            break;
+
+        case 202: // ipc_receive(handle, buffer, capacity, size_out)
+            ret = ipc_receive_user_message(frame->rdi, frame->rsi, frame->rdx,
+                                           frame->r10);
+            break;
+
+        case 203: // ipc_shutdown(handle), restricted to endpoint administrator
+            ret = ipc_shutdown_user_endpoint(frame->rdi);
+            break;
+
+        case 204: // spawn_with_ipc(path, argv, envp, endpoint_handle)
+            ret = spawn_user_process(frame->rdi, frame->rsi, frame->rdx,
+                                     true, frame->r10);
+            break;
+
+        case 205: // ipc_take_inherited_endpoint()
+            ret = ipc_take_inherited_user_endpoint();
             break;
 
         case 0: // read (fd, buf, count)

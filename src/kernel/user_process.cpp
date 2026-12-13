@@ -67,7 +67,8 @@ UserProcessCreateResult user_process_create_from_elf(VFS::FileObject& file,
                                                       uint64_t file_size,
                                                       UserProcessImage* output,
                                                       const UserProcessArguments* arguments,
-                                                      Process* parent) {
+                                                      Process* parent,
+                                                      KernelObject* inherited_ipc_endpoint) {
     if (output) *output = {};
     if (!output) return create_result(UserProcessCreateError::InvalidArgument);
     const UserProcessArguments empty_arguments{};
@@ -85,6 +86,20 @@ UserProcessCreateResult user_process_create_from_elf(VFS::FileObject& file,
         UserProcessCreateResult result = create_result(UserProcessCreateError::ProcessCreationFailed);
         result.process_error = process_result;
         return result;
+    }
+
+    if (inherited_ipc_endpoint) {
+        if (inherited_ipc_endpoint->type() != KernelObjectType::IpcEndpoint) {
+            cleanup_unpublished(process, nullptr);
+            return create_result(UserProcessCreateError::InvalidArgument);
+        }
+        int32_t child_handle = process->handles.install(inherited_ipc_endpoint,
+            HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
+        if (child_handle < 0) {
+            cleanup_unpublished(process, nullptr);
+            return create_result(UserProcessCreateError::InheritedHandleInstallFailed);
+        }
+        __atomic_store_n(&process->inherited_ipc_handle, child_handle, __ATOMIC_RELEASE);
     }
 
     ElfImageInfo image{};

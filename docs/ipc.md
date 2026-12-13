@@ -1,10 +1,8 @@
 # Kernel IPC core
 
-Milestone 10 adds a kernel-only message endpoint in `include/kernel/ipc.hpp`
-and `src/kernel/ipc.cpp`. It is not exposed as a syscall, and SSM does not use
-it. Future syscall work can install `IpcEndpoint` objects into the existing
-generation-checked process handle table because endpoints derive from
-`KernelObject` and use `KernelObjectType::IpcEndpoint`.
+Milestones 10 and 11 provide a kernel message endpoint in
+`include/kernel/ipc.hpp` and `src/kernel/ipc.cpp`, plus a small Ring 3 syscall
+and libc interface. SSM does not use IPC.
 
 ## Endpoint and ownership
 
@@ -19,6 +17,21 @@ returns `Success`; later calls return `AlreadyClosed`. Sends after close return
 is empty, they return `EndpointClosed`. The endpoint and its buffered messages
 are destroyed when the last reference is released. Closing does not implicitly
 drop caller or handle references.
+
+Ring 3 creation returns a process-local generation-checked handle. The creator
+gets READ, WRITE, DUPLICATE, and ADMIN rights. Existing syscall `close(handle)`
+releases only the caller's handle. `ipc_shutdown(handle)` closes the shared
+queue and requires ADMIN. A separately held handle remains valid after another
+process closes its local handle; inherited children receive only READ and
+WRITE rights.
+
+The only cross-process capability transfer in this milestone is explicit
+`spawn_with_ipc(path, argv, envp, endpoint)`: the caller may pass one endpoint
+to a newly created direct child. The kernel installs a restricted handle in
+the unpublished child's handle table before publishing its first thread. The
+child retrieves this handle once with `ipc_take_inherited_endpoint()`. Handles
+remain process-local; there is no lookup or access to another process's table,
+and no arbitrary transfer to already-running processes.
 
 Each send and receive operation takes a temporary endpoint reference and
 records it on the current thread. A blocked receiver therefore keeps the
@@ -42,12 +55,19 @@ without changing the queue. Multiple senders are serialized by the endpoint
 lock; FIFO order is the order in which sends enter that lock. The implementation
 does not promise sender fairness.
 
-`receive(buffer, capacity, &size, block)` requires a non-null size output. It
+Kernel `receive(buffer, capacity, &size, block)` requires a non-null size output. It
 sets the output to zero before waiting, then to the message length when a
 message is available. If capacity is too small, it returns `BufferTooSmall`,
 stores the required size, and leaves the message queued. A nonblocking receive
 on an empty open endpoint returns `WouldBlock`. A blocking receive sleeps on
 the scheduler wait channel until a message or close is observed.
+
+The userspace wrapper always performs a blocking receive. It accepts a
+capacity from 0 through 256 bytes. On an insufficient capacity it returns
+`-EMSGSIZE`, writes the required message size, and leaves the message queued.
+Invalid output ranges are rejected before blocking. A buffer unmapped while the
+call sleeps is revalidated after wakeup; if it is then invalid the call returns
+`-EFAULT` (the already received message has been consumed).
 
 ## Blocking, wakeup, and SMP
 
@@ -69,18 +89,25 @@ termination path on four virtual CPUs.
 
 ## Results
 
-`IpcResult` reports `Success`, `InvalidArgument`, `MessageTooLarge`,
+The kernel `IpcResult` reports `Success`, `InvalidArgument`, `MessageTooLarge`,
 `BufferTooSmall`, `QueueFull`, `WouldBlock`, `EndpointClosed`, `AlreadyClosed`,
 or `SchedulerUnavailable`. Endpoint creation reports allocation failure with
 `nullptr`. Operations made without an available scheduler-managed thread
 return `SchedulerUnavailable`.
 
+The userspace functions in `userspace/libc/include/ipc.h` return nonnegative
+handles, status values, or byte counts on success and negative errno values on
+failure; this libc does not set a global `errno`. Syscall numbers and exact
+error mappings are documented in [syscalls.md](syscalls.md).
+
 Blocking receive has no independent interruption or cancellation result. A
 terminated thread does not resume to receive an error; its cleanup path releases
 the IPC operation reference. There are no blocking senders, timeouts, endpoint
-pair abstraction, userspace syscall wrappers, shared memory, or service
-registry in this milestone. A future syscall wrapper must validate user ranges
-and copy user message data before calling this kernel API.
+pair abstraction, shared memory, or service registry. Each endpoint is one
+shared FIFO queue, so any receiver on that endpoint consumes the next message;
+applications that need request/reply routing must coordinate message order.
+Directional endpoint pairs are not provided. A process may intentionally block
+forever if another holder neither sends nor calls `ipc_shutdown`.
 
 ## Tests
 
@@ -90,5 +117,8 @@ multiple queued messages, concurrent senders and receivers, close semantics,
 blocked receiver wakeup, and reference cleanup against the actual endpoint
 implementation. `make qemu-test-ipc` runs the kernel-backed blocking/wakeup,
 close, process termination, and resource-release checks with four virtual
-CPUs. These tests are targeted checks rather than an exhaustive proof of all
-SMP interleavings.
+CPUs. `make qemu-test-ipc-userspace` boots two independent Ring 3 processes on
+four virtual CPUs and verifies endpoint creation, handle transfer at spawn,
+message exchange, validation errors, restricted rights, blocked termination,
+and local close versus shared shutdown. These tests are targeted checks rather
+than an exhaustive proof of all SMP interleavings.

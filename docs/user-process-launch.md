@@ -83,6 +83,13 @@ transaction as the initial launcher. A failed spawn returns an error and does
 not publish a partial child. The returned PID can be monitored using the
 existing `waitpid`; a direct child can be stopped with `terminate`.
 
+Milestone 11 adds `spawn_with_ipc(path, argv, envp, endpoint)`. This is a
+deliberate one-endpoint capability handoff to that new child: the kernel
+installs a read/write-only handle before the child thread is published. The
+child retrieves it once with `ipc_take_inherited_endpoint()`. This does not
+inherit other parent handles or permit transfer to an unrelated process; see
+[`ipc.md`](ipc.md).
+
 SSM uses the existing policy parser and dependency plan. It waits for child
 termination through blocking `waitpid(-1, ...)`, records statuses, applies
 Never/OnFailure/Always restarts with bounded backoff, and stops services in

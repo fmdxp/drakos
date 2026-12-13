@@ -318,3 +318,10 @@ a blocked receiver, deferred thread destruction releases its endpoint
 operation reference, so endpoint close and final release do not depend on the
 waiter returning to kernel code. Full IPC semantics are documented in
 [`ipc.md`](ipc.md).
+
+Milestone 11 adds process-local IPC endpoint handles. The ordinary process
+handle-table cleanup releases them after the process's threads have stopped.
+`spawn_with_ipc` installs a single explicitly selected endpoint into the
+unpublished direct child with READ and WRITE rights before scheduler
+publication; other handles are not inherited. The child consumes the initial
+handle value once through `ipc_take_inherited_endpoint()`.

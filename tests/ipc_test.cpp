@@ -126,6 +126,14 @@ int main() {
     ok &= check(endpoint->receive(bytes, sizeof(bytes), nullptr, false) ==
                     IpcResult::InvalidArgument,
                 "receive requires a size output");
+    ok &= check(endpoint->retain() &&
+                    endpoint->receive_with_reference(bytes, sizeof(bytes), &received_size, false) ==
+                        IpcResult::WouldBlock && endpoint->reference_count() == 1,
+                "handle reference transfers to and is released by an IPC operation");
+    ok &= check(endpoint->retain() &&
+                    endpoint->receive_with_reference(nullptr, 1, &received_size, false) ==
+                        IpcResult::InvalidArgument && endpoint->reference_count() == 1,
+                "invalid retained receive releases transferred reference");
     ok &= check(endpoint->send(nullptr, 1) == IpcResult::InvalidArgument,
                 "nonempty message requires data");
     ok &= check(endpoint->send(bytes, IPC_MAX_MESSAGE_SIZE + 1) == IpcResult::MessageTooLarge,

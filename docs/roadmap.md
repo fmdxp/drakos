@@ -59,8 +59,8 @@ It does not imply that listed future capabilities already work.
 The SSM runtime is implemented in `userspace/ssm/`. Its host policy tests are
 `make test-ssm`; actual process management is exercised by
 `make qemu-test-userspace` with four virtual CPUs. Runtime timeouts, service
-privilege separation, userspace IPC/service discovery, shell/login, and recovery
-userspace remain future work and are not part of Milestone 9.
+privilege separation, SSM IPC integration/service discovery, shell/login, and
+recovery userspace remain future work and are not part of Milestone 9.
 
 See [system-service-manager.md](system-service-manager.md) for the current
 architecture, config format, test scope, and explicit limitations.
@@ -71,9 +71,13 @@ architecture, config format, test scope, and explicit limitations.
   16-slot FIFO queues with 256-byte copied messages, explicit close and queue
   results, blocking receive on the scheduler wait latch, and thread-owned
   operation references for termination cleanup. Host queue/concurrency tests
-  and four-CPU QEMU wake, close, and process-termination tests pass. The API is
-  kernel-only; userspace syscall exposure and SSM integration remain future
-  work. See [ipc.md](ipc.md).
+  and four-CPU QEMU wake, close, and process-termination tests pass. See
+  [ipc.md](ipc.md).
+- **Milestone 11 complete:** Ring 3 endpoint syscalls and libc wrappers support
+  create, send, blocking receive, shutdown, and one explicit endpoint capability
+  passed to a newly spawned direct child. Four-CPU QEMU tests verify actual
+  communication between independent Ring 3 processes. SSM integration remains
+  future work. See [ipc.md](ipc.md) and [syscalls.md](syscalls.md).
 
 ## Other documented memory and userspace limits
 

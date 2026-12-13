@@ -123,6 +123,8 @@ public:
     bool scheduler_cleanup_reference_held;
     Process* scheduler_next_pending;
     KernelHandleTable handles;
+    // One IPC endpoint explicitly inherited from spawn_with_ipc, if present.
+    volatile int32_t inherited_ipc_handle;
     VmRegionTable vm_regions;
     uintptr_t next_mmap_address;
 

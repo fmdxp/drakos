@@ -44,6 +44,12 @@ uint64_t syscall6(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3, uin
 #define SYS_umask      95
 #define SYS_gettimeofday 96
 #define SYS_getuid     102
+#define SYS_ipc_endpoint_create 200
+#define SYS_ipc_send            201
+#define SYS_ipc_receive         202
+#define SYS_ipc_shutdown        203
+#define SYS_spawn_with_ipc      204
+#define SYS_ipc_take_inherited  205
 
 #ifdef __cplusplus
 }

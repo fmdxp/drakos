@@ -131,9 +131,23 @@ IpcResult IpcEndpoint::send(const void* message, size_t size) {
 
 IpcResult IpcEndpoint::receive(void* buffer, size_t capacity, size_t* message_size,
                                bool block) {
-    if (!state_ || !message_size || (capacity && !buffer)) return IpcResult::InvalidArgument;
+    return receive_impl(buffer, capacity, message_size, block, false);
+}
+
+IpcResult IpcEndpoint::receive_with_reference(void* buffer, size_t capacity,
+                                               size_t* message_size, bool block) {
+    return receive_impl(buffer, capacity, message_size, block, true);
+}
+
+IpcResult IpcEndpoint::receive_impl(void* buffer, size_t capacity,
+                                    size_t* message_size, bool block,
+                                    bool reference_already_retained) {
+    if (!state_ || !message_size || (capacity && !buffer)) {
+        if (reference_already_retained) release();
+        return IpcResult::InvalidArgument;
+    }
     *message_size = 0;
-    if (!retain()) return IpcResult::EndpointClosed;
+    if (!reference_already_retained && !retain()) return IpcResult::EndpointClosed;
     if (!scheduler_begin_ipc_operation(this)) {
         release();
         return IpcResult::SchedulerUnavailable;

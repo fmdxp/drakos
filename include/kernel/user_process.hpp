@@ -19,6 +19,7 @@ enum class UserProcessCreateError : uint8_t {
     InvalidArguments,
     ArgumentLimitExceeded,
     ArgumentStorageExceeded,
+    InheritedHandleInstallFailed,
     CleanupFailed,
     InvalidParent,
 };
@@ -49,7 +50,8 @@ UserProcessCreateResult user_process_create_from_elf(VFS::FileObject& file,
                                                       uint64_t file_size,
                                                       UserProcessImage* output,
                                                       const UserProcessArguments* arguments = nullptr,
-                                                      Process* parent = nullptr);
+                                                      Process* parent = nullptr,
+                                                      KernelObject* inherited_ipc_endpoint = nullptr);
 
 // Test seam used by QEMU runtime tests to exercise thread-allocation rollback.
 void user_process_test_fail_next_thread_allocation();

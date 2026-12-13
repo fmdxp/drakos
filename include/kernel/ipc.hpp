@@ -28,12 +28,18 @@ public:
     // Receive copies one message. A short buffer leaves it queued and reports its size.
     IpcResult receive(void* buffer, size_t capacity, size_t* message_size,
                       bool block = true);
+    // Consumes one caller-owned retained endpoint reference and tracks it on
+    // the current thread, including when a blocking receiver is terminated.
+    IpcResult receive_with_reference(void* buffer, size_t capacity,
+                                    size_t* message_size, bool block = true);
 
 private:
     struct State;
     IpcEndpoint();
     ~IpcEndpoint() override;
     bool initialize();
+    IpcResult receive_impl(void* buffer, size_t capacity, size_t* message_size,
+                           bool block, bool reference_already_retained);
     State* state_;
     friend IpcEndpoint* ipc_endpoint_create();
 };
