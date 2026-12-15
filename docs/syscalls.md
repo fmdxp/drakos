@@ -4,7 +4,7 @@ System calls use the existing x86-64 register ABI and return either a
 nonnegative value or a negative errno value in RAX. The current libc wrappers
 return those negative values directly; they do not set a global `errno`.
 
-## IPC calls (Milestone 11)
+## IPC calls (Milestones 11-12)
 
 | Number | Call | Arguments | Success |
 | ---: | --- | --- | --- |
@@ -28,6 +28,33 @@ handle table before publishing its initial thread. The child retrieves that
 handle once with syscall 205. No kernel pointer or parent handle-table entry is
 exposed.
 Ordinary `spawn` does not inherit handles.
+
+## Shared memory calls (Milestone 12)
+
+| Number | Call | Arguments | Success |
+| ---: | --- | --- | --- |
+| 206 | `spawn_with_shared_memory(path, argv, envp, handle, permissions)` | RDI, RSI, RDX, R10, R8 | child PID |
+| 207 | `shared_memory_take_inherited()` | none | one child-local handle |
+| 208 | `shared_memory_create(size)` | RDI | process-local handle |
+| 209 | `shared_memory_map(handle, address, size, offset, permissions)` | RDI, RSI, RDX, R10, R8 | user virtual address |
+| 210 | `shared_memory_unmap(address, size)` | RDI, RSI | `0` |
+
+Syscall 3 closes the local shared-memory handle. Create size, map size, offset,
+address, and unmap size are page aligned; object size is between one page and
+16 MiB. Mapping permissions are `READ` and optional `WRITE`; execute and unknown
+bits are rejected. Address zero asks the kernel to select a user virtual range.
+The map handle must have READ and MAP, plus WRITE for a writable mapping.
+Invalid/stale/insufficient-rights handles return `-EBADF`; malformed sizes,
+offsets, flags, and ranges return `-EINVAL`; frame or page-table exhaustion
+returns `-ENOMEM`. Shared-memory mapping also requires NX support so the kernel
+can enforce non-executable mappings.
+
+`spawn_with_shared_memory` transfers only a valid shared-memory object handle
+with DUPLICATE and the requested rights. The direct child receives READ and
+MAP, and WRITE only if requested. No other handle rights are inherited. The
+child retrieves this handle once with syscall 207. Details about frame lifetime,
+mapping references, cleanup, and libc declarations are in
+[shared-memory.md](shared-memory.md).
 
 Messages are copied in and out of kernel memory and are at most 256 bytes. Send
 does not block and returns:

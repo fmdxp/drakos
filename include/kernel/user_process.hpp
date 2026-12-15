@@ -51,7 +51,9 @@ UserProcessCreateResult user_process_create_from_elf(VFS::FileObject& file,
                                                       UserProcessImage* output,
                                                       const UserProcessArguments* arguments = nullptr,
                                                       Process* parent = nullptr,
-                                                      KernelObject* inherited_ipc_endpoint = nullptr);
+                                                      KernelObject* inherited_ipc_endpoint = nullptr,
+                                                      KernelObject* inherited_shared_memory = nullptr,
+                                                      uint32_t inherited_shared_memory_rights = 0);
 
 // Test seam used by QEMU runtime tests to exercise thread-allocation rollback.
 void user_process_test_fail_next_thread_allocation();

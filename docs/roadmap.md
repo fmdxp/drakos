@@ -78,12 +78,18 @@ architecture, config format, test scope, and explicit limitations.
   passed to a newly spawned direct child. Four-CPU QEMU tests verify actual
   communication between independent Ring 3 processes. SSM integration remains
   future work. See [ipc.md](ipc.md) and [syscalls.md](syscalls.md).
+- **Milestone 12 complete:** shared-memory kernel objects own zeroed physical
+  frames; per-process VM-region references keep objects alive independently of
+  handles; transactional borrowed PTE mappings share those frames across user
+  address spaces. Restricted direct-child capability inheritance supports
+  read-only or writable handles. Four-CPU QEMU verifies independent Ring 3
+  mappings, cross-process writes, rights checks, handle closure, and termination
+  with an active mapping. See [shared-memory.md](shared-memory.md).
 
 ## Other documented memory and userspace limits
 
 - `mprotect`, file-backed VM fault resolution, and Copy-on-Write are not
   implemented.
-- A permission-controlled shared-memory API is not implemented.
 - NX enforcement is unavailable on CPUs without NX support.
 - The current user isolation boundary is an early kernel foundation, not a
   complete security model.

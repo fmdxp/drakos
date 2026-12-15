@@ -33,6 +33,7 @@ ARGS_ENV_TEST_ELF = args_env_test.elf
 SSM_ELF = ssm.elf
 SERVICE_ELFS = dia.elf chi.elf ret.elf bas.elf
 IPC_TEST_ELFS = ipc_parent.elf ipc_child.elf
+SHARED_MEMORY_TEST_ELFS = shared_parent.elf shared_child.elf
 LIBC_OBJS = $(SRCS_C:.c=.o) $(SRCS_S:.S=.o)
 
 SRCS_C = $(wildcard libc/*.c)
@@ -41,7 +42,7 @@ SRCS_S = $(wildcard libc/*.S)
 
 OBJS = $(SRCS_C:.c=.o) $(SRCS_CXX:.cpp=.o) $(SRCS_S:.S=.o)
 
-all: $(TARGET_DRK) $(ARGS_ENV_TEST_ELF) $(SSM_ELF) $(SERVICE_ELFS) $(IPC_TEST_ELFS)
+all: $(TARGET_DRK) $(ARGS_ENV_TEST_ELF) $(SSM_ELF) $(SERVICE_ELFS) $(IPC_TEST_ELFS) $(SHARED_MEMORY_TEST_ELFS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -83,6 +84,12 @@ ipc_parent.elf: $(LIBC_OBJS) ipc_parent.o user.ld
 ipc_child.elf: $(LIBC_OBJS) ipc_child.o user.ld
 	$(LD) -T user.ld -o $@ $(LIBC_OBJS) ipc_child.o
 
+shared_parent.elf: $(LIBC_OBJS) shared_parent.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) shared_parent.o
+
+shared_child.elf: $(LIBC_OBJS) shared_child.o user.ld
+	$(LD) -T user.ld -o $@ $(LIBC_OBJS) shared_child.o
+
 clean:
 	rm -f *.o libc/*.o ssm/*.o services/*.o $(TARGET_ELF) $(TARGET_DRK) \
-		$(ARGS_ENV_TEST_ELF) $(SSM_ELF) $(SERVICE_ELFS) $(IPC_TEST_ELFS)
+		$(ARGS_ENV_TEST_ELF) $(SSM_ELF) $(SERVICE_ELFS) $(IPC_TEST_ELFS) $(SHARED_MEMORY_TEST_ELFS)

@@ -40,6 +40,10 @@ VmRegionResult VmRegionTable::insert(const VmRegion& region) {
     if (region.type == VmRegionType::File &&
         (!region.backing || region.backing->type() != KernelObjectType::File))
         return VmRegionResult::InvalidBacking;
+    if (region.type == VmRegionType::SharedMemory &&
+        (!region.backing || region.backing->type() != KernelObjectType::SharedMemory ||
+         region.sharing != VmRegionSharing::Shared))
+        return VmRegionResult::InvalidBacking;
     if ((region.backing && !region.backing->retain())) return VmRegionResult::InvalidBacking;
 
     uint64_t flags = lock();

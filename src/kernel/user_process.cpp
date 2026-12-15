@@ -68,7 +68,9 @@ UserProcessCreateResult user_process_create_from_elf(VFS::FileObject& file,
                                                       UserProcessImage* output,
                                                       const UserProcessArguments* arguments,
                                                       Process* parent,
-                                                      KernelObject* inherited_ipc_endpoint) {
+                                                      KernelObject* inherited_ipc_endpoint,
+                                                      KernelObject* inherited_shared_memory,
+                                                      uint32_t inherited_shared_memory_rights) {
     if (output) *output = {};
     if (!output) return create_result(UserProcessCreateError::InvalidArgument);
     const UserProcessArguments empty_arguments{};
@@ -100,6 +102,25 @@ UserProcessCreateResult user_process_create_from_elf(VFS::FileObject& file,
             return create_result(UserProcessCreateError::InheritedHandleInstallFailed);
         }
         __atomic_store_n(&process->inherited_ipc_handle, child_handle, __ATOMIC_RELEASE);
+    }
+
+    if (inherited_shared_memory) {
+        constexpr uint32_t allowed = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_MAP;
+        if (inherited_shared_memory->type() != KernelObjectType::SharedMemory ||
+            !(inherited_shared_memory_rights & HANDLE_RIGHT_READ) ||
+            !(inherited_shared_memory_rights & HANDLE_RIGHT_MAP) ||
+            (inherited_shared_memory_rights & ~allowed)) {
+            cleanup_unpublished(process, nullptr);
+            return create_result(UserProcessCreateError::InvalidArgument);
+        }
+        int32_t child_handle = process->handles.install(inherited_shared_memory,
+                                                         inherited_shared_memory_rights);
+        if (child_handle < 0) {
+            cleanup_unpublished(process, nullptr);
+            return create_result(UserProcessCreateError::InheritedHandleInstallFailed);
+        }
+        __atomic_store_n(&process->inherited_shared_memory_handle, child_handle,
+                         __ATOMIC_RELEASE);
     }
 
     ElfImageInfo image{};

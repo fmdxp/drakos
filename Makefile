@@ -85,7 +85,7 @@ LDFLAGS	=	-T linker.ld -nostdlib
 
 ## Targets ##
 
-.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack test-ipc qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure qemu-test-ipc qemu-test-ipc-userspace
+.PHONY: all clean run debug images test-initcalls test-font test-pmm test-vmm test-heap test-handles test-vm-regions test-ssm test-user-stack test-ipc qemu-test-address-space qemu-test-userspace qemu-test-userspace-failures qemu-test-userspace-default qemu-test-ssm-required-failure qemu-test-ipc qemu-test-ipc-userspace qemu-test-shared-memory
 
 all: $(ISO) build_userspace
 
@@ -362,6 +362,21 @@ qemu-test-ipc-userspace: $(ISO) build_userspace
 	grep -q 'IPC_USERSPACE_PASS' "$$test_root/serial.log"; \
 	echo 'Four-CPU Ring 3 IPC communication QEMU test: PASS'
 
+qemu-test-shared-memory: $(ISO) build_userspace
+	@set -eu; test_root=$$(mktemp -d /tmp/drakos-shm-test.XXXXXX); \
+	trap 'rm -rf "$$test_root"' EXIT; \
+	cp -a iso_root "$$test_root/root"; \
+	sed 's/cmdline: drakos.mode=normal/cmdline: drakos.mode=verbose drakos.test=shared-memory-userspace/' limine.conf > "$$test_root/root/limine.conf"; \
+	xorriso -as mkisofs -R -r -J -V DRAKOS-SHM-TEST --efi-boot limine-uefi-cd.bin --efi-boot-part --efi-boot-image "$$test_root/root" -o "$$test_root/test.iso" >/dev/null 2>&1; \
+	truncate -s 64M "$$test_root/disk.img"; mkfs.fat -F 32 "$$test_root/disk.img" >/dev/null; \
+	mcopy -i "$$test_root/disk.img" userspace/shared_parent.elf ::/shmpr.elf; \
+	mcopy -i "$$test_root/disk.img" userspace/shared_child.elf ::/shmchd.elf; \
+	set +e; timeout 15s qemu-system-x86_64 -cpu max -smp 4 -bios /usr/share/ovmf/OVMF.fd -cdrom "$$test_root/test.iso" -m 256M -display none -serial "file:$$test_root/serial.log" -monitor none -no-reboot -device ahci,id=ahci -drive "file=$$test_root/disk.img,format=raw,if=none,id=disk" -device ide-hd,bus=ahci.0,drive=disk; qemu_status=$$?; set -e; \
+	if [ "$$qemu_status" -ne 124 ]; then cat "$$test_root/serial.log"; echo "QEMU shared memory test exited unexpectedly: $$qemu_status"; exit 1; fi; \
+	cat "$$test_root/serial.log"; \
+	grep -q 'SHARED_MEMORY_USERSPACE_PASS' "$$test_root/serial.log"; \
+	echo 'Four-CPU Ring 3 shared-memory communication QEMU test: PASS'
+
 debug: $(ISO) images seed_disk
 	qemu-system-x86_64 \
 		-cpu max \
@@ -423,9 +438,9 @@ build/pmm_tests: tests/pmm_test.cpp src/memory/pmm.cpp include/memory/pmm.hpp in
 test-pmm: build/pmm_tests
 	./build/pmm_tests
 
-build/vmm_tests: tests/vmm_test.cpp tests/vm_region_test.cpp tests/page_cache_test.cpp tests/process_lifecycle_test.cpp tests/elf_loader_test.cpp src/kernel/elf_loader.cpp src/kernel/process.cpp src/kernel/vm_region.cpp src/kernel/handle.cpp src/fs/page_cache.cpp src/fs/vfs.cpp src/memory/pmm.cpp src/memory/vmm.cpp include/memory/pmm.hpp include/memory/vmm.hpp include/kernel/limine_requests.hpp include/kernel/vm_region.hpp include/kernel/elf_loader.hpp include/kernel/elf.hpp include/fs/page_cache.hpp include/kernel/thread.hpp
+build/vmm_tests: tests/vmm_test.cpp tests/vm_region_test.cpp tests/page_cache_test.cpp tests/process_lifecycle_test.cpp tests/elf_loader_test.cpp src/kernel/elf_loader.cpp src/kernel/process.cpp src/kernel/vm_region.cpp src/kernel/handle.cpp src/kernel/shared_memory.cpp src/fs/page_cache.cpp src/fs/vfs.cpp src/memory/pmm.cpp src/memory/vmm.cpp include/memory/pmm.hpp include/memory/vmm.hpp include/kernel/limine_requests.hpp include/kernel/vm_region.hpp include/kernel/shared_memory.hpp include/kernel/elf_loader.hpp include/kernel/elf.hpp include/fs/page_cache.hpp include/kernel/thread.hpp
 	@mkdir -p $(BUILD)
-	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror -pthread -DDRAKOS_HOST_TEST -Iinclude -Iinclude/memory -Iinclude/kernel -Iinclude/fs -Iinclude/drivers $< tests/vm_region_test.cpp tests/page_cache_test.cpp tests/process_lifecycle_test.cpp tests/elf_loader_test.cpp src/kernel/elf_loader.cpp src/kernel/process.cpp src/kernel/vm_region.cpp src/kernel/handle.cpp src/fs/page_cache.cpp src/fs/vfs.cpp src/memory/pmm.cpp src/memory/vmm.cpp -o $@
+	$(HOST_CXX) -std=c++20 -Wall -Wextra -Werror -pthread -DDRAKOS_HOST_TEST -Iinclude -Iinclude/memory -Iinclude/kernel -Iinclude/fs -Iinclude/drivers $< tests/vm_region_test.cpp tests/page_cache_test.cpp tests/process_lifecycle_test.cpp tests/elf_loader_test.cpp src/kernel/elf_loader.cpp src/kernel/process.cpp src/kernel/vm_region.cpp src/kernel/handle.cpp src/kernel/shared_memory.cpp src/fs/page_cache.cpp src/fs/vfs.cpp src/memory/pmm.cpp src/memory/vmm.cpp -o $@
 
 test-vmm: build/vmm_tests
 	./build/vmm_tests

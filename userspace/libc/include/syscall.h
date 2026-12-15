@@ -50,6 +50,11 @@ uint64_t syscall6(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3, uin
 #define SYS_ipc_shutdown        203
 #define SYS_spawn_with_ipc      204
 #define SYS_ipc_take_inherited  205
+#define SYS_spawn_with_shared_memory 206
+#define SYS_shared_memory_take_inherited 207
+#define SYS_shared_memory_create 208
+#define SYS_shared_memory_map 209
+#define SYS_shared_memory_unmap 210
 
 #ifdef __cplusplus
 }

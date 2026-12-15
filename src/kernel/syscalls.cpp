@@ -28,6 +28,7 @@
 #include "kernel/smp.hpp"
 #include "kernel/user_process.hpp"
 #include "kernel/ipc.hpp"
+#include "kernel/shared_memory.hpp"
 #include "kernel/user_stack.hpp"
 #include "cpu.hpp"
 #include <stddef.h>
@@ -104,8 +105,9 @@ static bool copy_user_vector(uintptr_t vector, const char** output, size_t capac
 
 static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address,
                                   uintptr_t envp_address,
-                                  bool inherit_endpoint = false,
-                                  uint64_t inherited_endpoint_handle = 0);
+                                  uint8_t inheritance_kind = 0,
+                                  uint64_t inherited_handle = 0,
+                                  uint64_t inherited_shared_rights = 0);
 
 static Process* current_user_process() {
     Thread* current = scheduler_get_current_thread();
@@ -159,19 +161,38 @@ static bool write_user_console(uintptr_t address, size_t length) {
 
 static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address,
                                   uintptr_t envp_address,
-                                  bool inherit_endpoint,
-                                  uint64_t inherited_endpoint_handle) {
+                                  uint8_t inheritance_kind,
+                                  uint64_t inherited_handle,
+                                  uint64_t inherited_shared_rights) {
     Process* parent = current_user_process();
     if (!parent) return -EPERM;
-    KernelObjectGuard inherited_endpoint;
-    if (inherit_endpoint) {
-        if (inherited_endpoint_handle > INT32_MAX) return -EBADF;
-        KernelObject* acquired_endpoint = parent->handles.acquire(
-            static_cast<int32_t>(inherited_endpoint_handle),
-            KernelObjectType::IpcEndpoint,
-            HANDLE_RIGHT_DUPLICATE | HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
-        if (!acquired_endpoint) return -EBADF;
-        inherited_endpoint.reset(acquired_endpoint);
+    KernelObjectGuard inherited_capability;
+    uint32_t child_rights = 0;
+    if (inheritance_kind) {
+        if (inherited_handle > INT32_MAX) return -EBADF;
+        KernelObjectType type = KernelObjectType::Any;
+        uint32_t required = HANDLE_RIGHT_DUPLICATE;
+        if (inheritance_kind == 1) {
+            type = KernelObjectType::IpcEndpoint;
+            required |= HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE;
+        } else if (inheritance_kind == 2) {
+            constexpr uint32_t allowed = SHM_PERMISSION_READ | SHM_PERMISSION_WRITE;
+            if ((inherited_shared_rights & ~allowed) ||
+                !(inherited_shared_rights & SHM_PERMISSION_READ)) return -EINVAL;
+            type = KernelObjectType::SharedMemory;
+            child_rights = HANDLE_RIGHT_MAP | HANDLE_RIGHT_READ;
+            required |= child_rights;
+            if (inherited_shared_rights & SHM_PERMISSION_WRITE) {
+                child_rights |= HANDLE_RIGHT_WRITE;
+                required |= HANDLE_RIGHT_WRITE;
+            }
+        } else {
+            return -EINVAL;
+        }
+        KernelObject* capability = parent->handles.acquire(
+            static_cast<int32_t>(inherited_handle), type, required);
+        if (!capability) return -EBADF;
+        inherited_capability.reset(capability);
     }
     SpawnArgumentCopy copy{};
     {
@@ -196,7 +217,9 @@ static int64_t spawn_user_process(uintptr_t path_address, uintptr_t argv_address
     const UserProcessArguments arguments{copy.argv, copy.argc, copy.envp, copy.envc};
     UserProcessImage image{};
     UserProcessCreateResult result = user_process_create_from_elf(
-        *file, 0, file_size, &image, &arguments, parent, inherited_endpoint.get());
+        *file, 0, file_size, &image, &arguments, parent,
+        inheritance_kind == 1 ? inherited_capability.get() : nullptr,
+        inheritance_kind == 2 ? inherited_capability.get() : nullptr, child_rights);
     file->release();
     if (result.error != UserProcessCreateError::Success || !image.process) {
         switch (result.error) {
@@ -341,6 +364,96 @@ static int64_t ipc_shutdown_user_endpoint(uint64_t raw_handle) {
     }
 }
 
+static int64_t shared_memory_create_user_object(uint64_t size) {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    if (!size || size > SHARED_MEMORY_MAX_SIZE || (size & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    SharedMemoryObject* object = SharedMemoryObject::create(static_cast<size_t>(size));
+    if (!object) return -ENOMEM;
+    constexpr uint32_t rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE |
+        HANDLE_RIGHT_MAP | HANDLE_RIGHT_DUPLICATE;
+    int32_t handle = process->handles.install(object, rights);
+    object->release();
+    return handle < 0 ? -EMFILE : handle;
+}
+
+static int64_t shared_memory_map_user(uint64_t raw_handle, uintptr_t address,
+                                      uint64_t size, uint64_t offset,
+                                      uint64_t permissions) {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    if (raw_handle > INT32_MAX) return -EBADF;
+    if (size > SIZE_MAX || offset > SIZE_MAX ||
+        permissions > UINT8_MAX || !size || (size & (PAGE_SIZE - 1)) ||
+        (offset & (PAGE_SIZE - 1)) ||
+        (permissions & ~(SHM_PERMISSION_READ | SHM_PERMISSION_WRITE)) ||
+        !(permissions & SHM_PERMISSION_READ)) return -EINVAL;
+    uint32_t required = HANDLE_RIGHT_MAP | HANDLE_RIGHT_READ;
+    if (permissions & SHM_PERMISSION_WRITE) required |= HANDLE_RIGHT_WRITE;
+    KernelObjectGuard object(process->handles.acquire(static_cast<int32_t>(raw_handle),
+        KernelObjectType::SharedMemory, required));
+    if (!object.get()) return -EBADF;
+
+    UserMappingGuard mapping_guard(process);
+    if (!address) {
+        uintptr_t next = __atomic_load_n(&process->next_mmap_address, __ATOMIC_RELAXED);
+        for (;;) {
+            constexpr uintptr_t USER_LIMIT = 1ULL << 47;
+            if (size > USER_LIMIT) return -EINVAL;
+            if (next > USER_LIMIT - size) return -ENOMEM;
+            uintptr_t following = next + size;
+            if (__atomic_compare_exchange_n(&process->next_mmap_address, &next, following,
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                address = next;
+                break;
+            }
+        }
+    }
+    SharedMemoryResult result = static_cast<SharedMemoryObject*>(object.get())->map(
+        process->page_table_phys, process->vm_regions, address,
+        static_cast<size_t>(size), static_cast<size_t>(offset),
+        static_cast<uint8_t>(permissions));
+    switch (result) {
+        case SharedMemoryResult::Success: return static_cast<int64_t>(address);
+        case SharedMemoryResult::OutOfMemory: return -ENOMEM;
+        case SharedMemoryResult::InvalidArgument: return -EINVAL;
+        case SharedMemoryResult::AlreadyMapped: return -EINVAL;
+        case SharedMemoryResult::InvalidAddressSpace: return -EINVAL;
+        case SharedMemoryResult::MappingFailure: return -EIO;
+        case SharedMemoryResult::InvalidMapping: return -EINVAL;
+    }
+    return -EIO;
+}
+
+static int64_t shared_memory_unmap_user(uintptr_t address, uint64_t size) {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    if (size > SIZE_MAX) return -EINVAL;
+    UserMappingGuard mapping_guard(process);
+    SharedMemoryResult result = SharedMemoryObject::unmap(
+        process->page_table_phys, process->vm_regions, address,
+        static_cast<size_t>(size));
+    switch (result) {
+        case SharedMemoryResult::Success: return 0;
+        case SharedMemoryResult::OutOfMemory: return -ENOMEM;
+        case SharedMemoryResult::InvalidArgument:
+        case SharedMemoryResult::AlreadyMapped:
+        case SharedMemoryResult::InvalidAddressSpace:
+        case SharedMemoryResult::MappingFailure:
+        case SharedMemoryResult::InvalidMapping: return -EINVAL;
+    }
+    return -EINVAL;
+}
+
+static int64_t shared_memory_take_inherited() {
+    Process* process = current_user_process();
+    if (!process) return -EPERM;
+    int32_t handle = __atomic_exchange_n(&process->inherited_shared_memory_handle, -1,
+                                         __ATOMIC_ACQ_REL);
+    return handle < 0 ? -ENOENT : handle;
+}
+
 static int64_t ipc_take_inherited_user_endpoint() {
     Process* process = current_user_process();
     if (!process) return -EPERM;
@@ -397,11 +510,33 @@ extern "C" void syscall_handler(SyscallFrame* frame) {
 
         case 204: // spawn_with_ipc(path, argv, envp, endpoint_handle)
             ret = spawn_user_process(frame->rdi, frame->rsi, frame->rdx,
-                                     true, frame->r10);
+                                     1, frame->r10);
             break;
 
         case 205: // ipc_take_inherited_endpoint()
             ret = ipc_take_inherited_user_endpoint();
+            break;
+
+        case 206: // spawn_with_shared_memory(path, argv, envp, handle, rights)
+            ret = spawn_user_process(frame->rdi, frame->rsi, frame->rdx,
+                                     2, frame->r10, frame->r8);
+            break;
+
+        case 207: // shared_memory_take_inherited()
+            ret = shared_memory_take_inherited();
+            break;
+
+        case 208: // shared_memory_create(size)
+            ret = shared_memory_create_user_object(frame->rdi);
+            break;
+
+        case 209: // shared_memory_map(handle, address, size, offset, permissions)
+            ret = shared_memory_map_user(frame->rdi, frame->rsi, frame->rdx,
+                                         frame->r10, frame->r8);
+            break;
+
+        case 210: // shared_memory_unmap(address, size)
+            ret = shared_memory_unmap_user(frame->rdi, frame->rsi);
             break;
 
         case 0: // read (fd, buf, count)
@@ -564,6 +699,18 @@ extern "C" void syscall_handler(SyscallFrame* frame) {
             }
             UserMappingGuard mapping_guard(process);
             uintptr_t end = addr + pages * PAGE_SIZE;
+            VmRegion shared_region{};
+            if (process->vm_regions.find(addr, &shared_region)) {
+                bool is_shared = shared_region.type == VmRegionType::SharedMemory;
+                VmRegionTable::release_snapshot(shared_region);
+                if (is_shared) {
+                    SharedMemoryResult shared_result = SharedMemoryObject::unmap(
+                        process->page_table_phys, process->vm_regions, addr,
+                        static_cast<size_t>(pages * PAGE_SIZE));
+                    ret = shared_result == SharedMemoryResult::Success ? 0 : -EINVAL;
+                    break;
+                }
+            }
             if (!process->vm_regions.covers(addr, end) ||
                 process->vm_regions.remove(addr, end) != VmRegionResult::Success) {
                 ret = -EINVAL;

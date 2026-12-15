@@ -2,7 +2,9 @@
 
 Milestones 10 and 11 provide a kernel message endpoint in
 `include/kernel/ipc.hpp` and `src/kernel/ipc.cpp`, plus a small Ring 3 syscall
-and libc interface. SSM does not use IPC.
+and libc interface. Milestone 12 adds reference-counted shared memory; its
+object and mapping semantics are documented in [shared-memory.md](shared-memory.md).
+SSM does not use IPC.
 
 ## Endpoint and ownership
 
@@ -25,13 +27,16 @@ queue and requires ADMIN. A separately held handle remains valid after another
 process closes its local handle; inherited children receive only READ and
 WRITE rights.
 
-The only cross-process capability transfer in this milestone is explicit
+The endpoint-only cross-process transfer from Milestone 11 is explicit
 `spawn_with_ipc(path, argv, envp, endpoint)`: the caller may pass one endpoint
 to a newly created direct child. The kernel installs a restricted handle in
 the unpublished child's handle table before publishing its first thread. The
 child retrieves this handle once with `ipc_take_inherited_endpoint()`. Handles
 remain process-local; there is no lookup or access to another process's table,
-and no arbitrary transfer to already-running processes.
+and no arbitrary transfer to already-running processes. Milestone 12 adds a
+separate `spawn_with_shared_memory` transfer for one shared-memory capability;
+it does not expose a process's handle table or change endpoint inheritance
+rights.
 
 Each send and receive operation takes a temporary endpoint reference and
 records it on the current thread. A blocked receiver therefore keeps the
@@ -103,7 +108,7 @@ error mappings are documented in [syscalls.md](syscalls.md).
 Blocking receive has no independent interruption or cancellation result. A
 terminated thread does not resume to receive an error; its cleanup path releases
 the IPC operation reference. There are no blocking senders, timeouts, endpoint
-pair abstraction, shared memory, or service registry. Each endpoint is one
+pair abstraction, or service registry. Each endpoint is one
 shared FIFO queue, so any receiver on that endpoint consumes the next message;
 applications that need request/reply routing must coordinate message order.
 Directional endpoint pairs are not provided. A process may intentionally block

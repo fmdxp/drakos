@@ -3,6 +3,7 @@
 #include "kernel/limine_requests.hpp"
 #include "kernel/idt.hpp"
 #include "kernel/vm_region.hpp"
+#include "kernel/shared_memory.hpp"
 #include "fs/vfs.hpp"
 #include "drivers/vga.hpp"
 
@@ -95,6 +96,143 @@ static size_t available_pages() {
     return count;
 }
 
+static bool run_shared_memory_tests() {
+    bool ok = true;
+    size_t before_failure = available_pages();
+    shared_memory_test_fail_after_frame_allocations(1);
+    ok &= check(SharedMemoryObject::create(2 * PAGE_SIZE) == nullptr &&
+                available_pages() == before_failure,
+                "shared memory frame allocation failure releases earlier frames");
+    shared_memory_test_fail_after_frame_allocations(-1);
+    ok &= check(SharedMemoryObject::create(0) == nullptr &&
+                SharedMemoryObject::create(PAGE_SIZE + 1) == nullptr &&
+                SharedMemoryObject::create(SHARED_MEMORY_MAX_SIZE + PAGE_SIZE) == nullptr,
+                "shared memory rejects zero, unaligned, and oversized objects");
+
+    SharedMemoryObject* object = SharedMemoryObject::create(2 * PAGE_SIZE);
+    if (!object) return check(false, "shared memory object allocation succeeds");
+    uintptr_t root_a = vmm_create_address_space();
+    uintptr_t root_b = vmm_create_address_space();
+    VmRegionTable regions_a;
+    VmRegionTable regions_b;
+    constexpr uintptr_t address_a = 0x10000000;
+    constexpr uintptr_t address_b = 0x20000000;
+    ok &= check(root_a && root_b, "shared memory test address spaces are created");
+    vmm_test_set_nx_enabled(false);
+    ok &= check(object->map(root_a, regions_a, address_a, PAGE_SIZE, 0,
+                SHM_PERMISSION_READ) == SharedMemoryResult::InvalidArgument &&
+                regions_a.count() == 0,
+                "shared memory refuses to map when NX protections are unavailable");
+    vmm_test_set_nx_enabled(true);
+    ok &= check(object->map(root_a, regions_a, address_a, PAGE_SIZE, 0,
+                SHM_PERMISSION_READ | SHM_PERMISSION_WRITE) == SharedMemoryResult::Success,
+                "shared memory maps writable in the first address space");
+    ok &= check(object->map(root_b, regions_b, address_b, PAGE_SIZE, 0,
+                SHM_PERMISSION_READ) == SharedMemoryResult::Success,
+                "same shared frame maps read-only at another virtual address");
+    ok &= check(object->reference_count() == 3,
+                "each VM region holds an independent object reference");
+
+    vmm_switch_address_space(root_a);
+    VmmMappingInfo mapping_a{};
+    bool mapped_a = vmm_query_mapping(address_a, &mapping_a);
+    ok &= check(mapped_a && (mapping_a.flags & VMM_USER) && (mapping_a.flags & VMM_WRITE) &&
+                mapping_a.ownership == VmmMappingInfo::Ownership::Borrowed,
+                "writable shared mapping is a borrowed user PTE");
+    vmm_switch_address_space(root_b);
+    VmmMappingInfo mapping_b{};
+    bool mapped_b = vmm_query_mapping(address_b, &mapping_b);
+    ok &= check(mapped_b && mapping_b.physical_page == mapping_a.physical_page &&
+                (mapping_b.flags & VMM_USER) && !(mapping_b.flags & VMM_WRITE),
+                "read-only mapping aliases the same physical frame without WRITE");
+    ok &= check(object->map(root_b, regions_b, address_b + PAGE_SIZE, PAGE_SIZE,
+                PAGE_SIZE, SHM_PERMISSION_READ | 4) == SharedMemoryResult::InvalidArgument,
+                "unsupported execute permission is rejected");
+    ok &= check(object->map(root_b, regions_b, address_b, PAGE_SIZE, 0,
+                SHM_PERMISSION_READ) == SharedMemoryResult::AlreadyMapped,
+                "existing shared mappings are not overwritten");
+
+    uintptr_t first_frame = mapping_a.physical_page;
+    object->release(); // Mapping references alone now own the object.
+    ok &= check(pmm_is_allocated_page(first_frame),
+                "closing the creator reference leaves mapped backing alive");
+    vmm_switch_address_space(root_a);
+    ok &= check(SharedMemoryObject::unmap(root_a, regions_a, address_a, PAGE_SIZE) ==
+                    SharedMemoryResult::Success && pmm_is_allocated_page(first_frame),
+                "unmapping one process preserves backing used by the other");
+    vmm_switch_address_space(root_b);
+    ok &= check(SharedMemoryObject::unmap(root_b, regions_b, address_b, PAGE_SIZE) ==
+                    SharedMemoryResult::Success && !pmm_is_allocated_page(first_frame),
+                "final mapping release frees the object frames exactly once");
+    vmm_switch_address_space(vmm_get_kernel_pml4());
+    ok &= check(vmm_destroy_address_space(root_a) == VmmAddressSpaceResult::Success &&
+                vmm_destroy_address_space(root_b) == VmmAddressSpaceResult::Success,
+                "shared-memory address spaces destroy cleanly after unmap");
+
+    uintptr_t rollback_root = vmm_create_address_space();
+    uintptr_t old_frame = pmm_alloc_page();
+    constexpr uintptr_t old_mapping = 0x30000000;
+    VmRegionTable rollback_regions;
+    ok &= check(vmm_map_page(rollback_root, old_mapping, old_frame,
+                VMM_PRESENT | VMM_USER) == VmmMapResult::Success,
+                "rollback test installs a pre-existing mapping");
+    SharedMemoryObject* rollback_object = SharedMemoryObject::create(2 * PAGE_SIZE);
+    if (!rollback_object) ok &= check(false, "rollback object allocation succeeds");
+    else {
+        constexpr uintptr_t fail_addresses[] = {
+            0x0000008000000000ULL, 0x000000C000000000ULL,
+            0x0000010000000000ULL,
+        };
+        for (int level = 0; level < 3; ++level) {
+            vmm_test_fail_page_table_allocation_after(level);
+            SharedMemoryResult result = rollback_object->map(rollback_root,
+                rollback_regions, fail_addresses[level], PAGE_SIZE, 0, SHM_PERMISSION_READ);
+            vmm_test_fail_page_table_allocation_after(-1);
+            ok &= check(result == SharedMemoryResult::OutOfMemory &&
+                        rollback_regions.count() == 0 && !leaf_entry(rollback_root,
+                            fail_addresses[level]),
+                        "shared mapping failure at each table level fully rolls back");
+        }
+
+        constexpr uintptr_t partial_failure_address = 0x401FF000;
+        vmm_test_fail_page_table_allocation_after(2);
+        SharedMemoryResult partial = rollback_object->map(rollback_root, rollback_regions,
+            partial_failure_address, 2 * PAGE_SIZE, 0, SHM_PERMISSION_READ);
+        vmm_test_fail_page_table_allocation_after(-1);
+        ok &= check(partial == SharedMemoryResult::OutOfMemory && rollback_regions.count() == 0 &&
+                    !leaf_entry(rollback_root, partial_failure_address) &&
+                    !leaf_entry(rollback_root, partial_failure_address + PAGE_SIZE),
+                    "failure after the first page mapping removes all partial leaves");
+        uintptr_t collision_frame = pmm_alloc_page();
+        constexpr uintptr_t collision_start = 0x503FF000;
+        ok &= check(vmm_map_page(rollback_root, collision_start + PAGE_SIZE,
+                    collision_frame, VMM_PRESENT | VMM_USER) == VmmMapResult::Success,
+                    "collision test installs a pre-existing second-page mapping");
+        SharedMemoryResult collision = rollback_object->map(rollback_root,
+            rollback_regions, collision_start, 2 * PAGE_SIZE, 0, SHM_PERMISSION_READ);
+        ok &= check(collision == SharedMemoryResult::AlreadyMapped &&
+                    !leaf_entry(rollback_root, collision_start) &&
+                    (leaf_entry(rollback_root, collision_start + PAGE_SIZE) &
+                        0x000FFFFFFFFFF000ULL) == collision_frame &&
+                    rollback_regions.count() == 0,
+                    "collision rollback removes only newly mapped pages and preserves the old leaf");
+        ok &= check((leaf_entry(rollback_root, old_mapping) & 0x000FFFFFFFFFF000ULL) == old_frame &&
+                    pmm_is_allocated_page(old_frame),
+                    "shared mapping rollback preserves pre-existing page tables and caller frame");
+        rollback_object->release();
+        ok &= check(vmm_unmap_page(rollback_root, collision_start + PAGE_SIZE) ==
+                    VmmUnmapResult::Success && pmm_is_allocated_page(collision_frame),
+                    "shared-memory collision frame remains caller-owned after unmap");
+        pmm_free_page(collision_frame);
+    }
+    vmm_switch_address_space(vmm_get_kernel_pml4());
+    ok &= check(vmm_destroy_address_space(rollback_root) == VmmAddressSpaceResult::Success &&
+                pmm_is_allocated_page(old_frame),
+                "address-space teardown preserves caller-owned borrowed frames");
+    pmm_free_page(old_frame);
+    return ok;
+}
+
 int main() {
     void* arena = aligned_alloc(PAGE_SIZE, ARENA_SIZE);
     if (!arena) return 2;
@@ -128,6 +266,9 @@ int main() {
 
     VMM vmm;
     bool ok = check(vmm.start(), "VMM creates a kernel page table over the fake PMM");
+    vmm_test_set_nx_enabled(true);
+    ok &= check(run_shared_memory_tests(), "shared memory ownership, permissions, and rollback tests pass");
+    vmm_test_set_nx_enabled(false);
     ok &= check(run_vm_region_metadata_test(), "region metadata and lifetime checks pass");
     ok &= check(run_page_cache_test(), "page-cache host checks pass");
     ok &= check(run_process_lifecycle_test(), "process lifecycle and creation transaction checks pass");

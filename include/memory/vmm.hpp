@@ -90,6 +90,9 @@ VmmMapResult vmm_map_mmio_page(uintptr_t virt, uintptr_t phys);
 
 // Query the active address space, including existing 1 GiB and 2 MiB leaves.
 bool vmm_query_mapping(uintptr_t virt, VmmMappingInfo* info);
+// Query a specific registered address space without switching CR3.
+bool vmm_query_mapping_page(uintptr_t pml4_phys, uintptr_t virt,
+                           VmmMappingInfo* info);
 
 // Map a virtual address to a physical address in a SPECIFIC address space (PML4).
 VmmMapResult vmm_map_page(uintptr_t pml4_phys, uintptr_t virt, uintptr_t phys, uint64_t flags);

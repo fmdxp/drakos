@@ -662,10 +662,17 @@ uintptr_t vmm_get_kernel_pml4() {
 }
 
 bool vmm_query_mapping(uintptr_t virt, VmmMappingInfo* info) {
+    return vmm_query_mapping_page(read_cr3() & PTE_ADDR_MASK, virt, info);
+}
+
+bool vmm_query_mapping_page(uintptr_t root, uintptr_t virt, VmmMappingInfo* info) {
     if (!info || !is_canonical(virt)) return false;
     uint64_t lock_flags = lock_vmm();
-    uintptr_t active_pml4 = read_cr3() & PTE_ADDR_MASK;
-    PageTable* pml4 = reinterpret_cast<PageTable*>(active_pml4 + pmm_hhdm_offset());
+    if (!valid_root(root)) {
+        unlock_vmm(lock_flags);
+        return false;
+    }
+    PageTable* pml4 = reinterpret_cast<PageTable*>(root + pmm_hhdm_offset());
     uint64_t e4 = pml4->entries[PML4_INDEX(virt)];
     if (!(e4 & VMM_PRESENT) || (e4 & PTE_PS)) {
         unlock_vmm(lock_flags);

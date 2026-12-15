@@ -125,6 +125,8 @@ public:
     KernelHandleTable handles;
     // One IPC endpoint explicitly inherited from spawn_with_ipc, if present.
     volatile int32_t inherited_ipc_handle;
+    // One shared-memory capability explicitly inherited at process creation.
+    volatile int32_t inherited_shared_memory_handle;
     VmRegionTable vm_regions;
     uintptr_t next_mmap_address;
 
